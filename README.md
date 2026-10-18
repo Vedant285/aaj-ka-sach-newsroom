@@ -249,6 +249,86 @@ Free Gemini quota does not guarantee capacity for 18 long articles/day. GitHub
 Actions usage allowances are separate from API quotas. Your Windows computer does
 not need to stay on: the workflow uses a GitHub-hosted Ubuntu runner.
 
+## Two sites, different news
+
+Aaj Ka Sach and TV10 India run this same newsroom on the same feeds. Left alone they
+pick the same stories: in the 14 days to 17 Oct 2026, 69 pairs of posts, one on each
+site, were written from the same source article. Two rules keep them apart.
+
+- **Each source article belongs to one site.** A source's ID is a hash of its address,
+  with tracking tags removed. IDs starting `0`-`7` belong to Aaj Ka Sach, `8`-`f` to
+  TV10 India. Both sites read every feed, but each fetches and writes from its own half
+  only, so the two never write from the same article. The rule (`sourceSite` in
+  `core.mjs`) must stay identical in both repositories, and a test in each pins it.
+- **Each site checks the other's headlines.** Before writing, the runner reads TV10
+  India's posts from the last 14 days from its public Sanity CDN (project `uh81euwc`).
+  This is a plain read: no token is sent, and nothing is ever written there. The newest
+  60 of its headlines join this site's own in `alreadyUsed`, so the model is told not to
+  retell them, and a generated headline too close to one of them is dropped with a
+  warning. Its source IDs count as used. `report.md` says how many of its posts were
+  checked. If the read fails, the run carries on with a warning; the split still holds.
+
+What this cannot catch: the public CDN shows published posts only, so drafts still
+waiting for approval on the other site are invisible. Both sites can therefore write
+same-day drafts about one event from two outlets' reports. Check the other site before
+approving a story that looks familiar.
+
+The split works only once both repositories run it, so upload the update to both.
+Each site now has half as many candidate stories per feed, which is why the feed list
+below was widened. If a category is left with a single usable source, the runner asks
+for one article instead of two and says so in the report.
+
+## Where the stories come from
+
+[`feeds.json`](./scripts/newsroom/feeds.json) lists 54 feeds from nine publishers. TV10
+India's copy is the same except that it calls the `others` category `national`.
+
+| Category | Publishers |
+| --- | --- |
+| `up` | Dainik Bhaskar, Amar Ujala, TV9 Bharatvarsh, India TV, ABP Live |
+| `uk` | Dainik Bhaskar (its Uttarakhand section page, as it has no feed), Amar Ujala, TV9 Bharatvarsh |
+| `delhi` | ABP Live (two feeds), Dainik Bhaskar, TV9 Bharatvarsh, India TV |
+| `world` | Dainik Bhaskar, BBC News (English), TV9 Bharatvarsh, India TV, ABP Live, Prabhat Khabar, Moneycontrol Hindi |
+| `dharma` | ABP Live, Amar Ujala, TV9 Bharatvarsh, Prabhat Khabar, India TV |
+| `business` | Dainik Bhaskar, ABP Live, TV9 Bharatvarsh, India TV, Moneycontrol Hindi, Prabhat Khabar |
+| `sports` | Dainik Bhaskar, BBC Sport (English), TV9 Bharatvarsh, India TV, ABP Live, Prabhat Khabar, Moneycontrol Hindi |
+| `others` | Dainik Bhaskar, ABP Live (two feeds), TV9 Bharatvarsh, India TV, Prabhat Khabar, BBC Hindi, Moneycontrol Hindi, Times Now Navbharat |
+| `lifestyle` | ABP Live (two feeds), TV9 Bharatvarsh, India TV (two feeds), Prabhat Khabar (two feeds) |
+
+**robots.txt is obeyed.** Before a feed or an article is fetched, the runner reads that
+site's `robots.txt` (once per site per run) and skips anything it closes, following
+the standard search engines use (RFC 9309). TV9, for example, closes every address
+containing `/astrology/` and Prabhat Khabar every address with a query string, and
+nothing stops their own feeds linking to such pages. The newsroom names itself as
+`AajKaSachNewsroom/1.0`, so a site can address it by that name. A site with no
+`robots.txt` closes nothing; a site whose file cannot be read (a server error or a
+timeout) is skipped for that run, and the report shows a `Feed …` warning.
+
+Bhaskar, BBC and Moneycontrol close their sites to named AI crawlers, GPTBot and
+Google-Extended among them. Those rules name other crawlers, not this newsroom, so
+they do not apply to it; whether to keep using those publishers is an editorial call.
+
+Hindi outlets left out, as checked on 17 Oct 2026 with the newsroom's own name:
+
+| Outlet | Why |
+| --- | --- |
+| Live Hindustan | Its feed server's `robots.txt` closes everything (`Disallow: /`). |
+| Oneindia Hindi | `robots.txt` closes everything, and the site refuses the newsroom (HTTP 403). |
+| Patrika | `robots.txt` closes `*/blog/*`, and every Patrika feed is under it. |
+| ETV Bharat | `robots.txt` closes its Hindi news sections. |
+| News18 Hindi, NDTV India | They refuse the newsroom (HTTP 403). |
+| Dainik Jagran, Navbharat Times | Their feeds are gone or empty. |
+| Zee News, Zee Business, Punjab Kesari, Webdunia | No usable feed. |
+| Jansatta | Its feeds carry XML `DOCTYPE` declarations, which the feed reader refuses for safety. |
+| DW Hindi | Feed empty. |
+| Aaj Tak | Only a home feed, mostly videos and horoscopes. |
+| Amar Ujala Delhi | Behind a paywall. Amar Ujala's other feeds are used. |
+
+Duplicate feeds were left out too. ABP Live's `lifestyle/religion`, `health` and
+`photo-gallery/lifestyle` feeds carry exactly the items of its `religion`,
+`lifestyle/health` and `lifestyle` feeds (the last was in the old list and has been
+removed), and every item in BBC Hindi's international feed is also in its main feed.
+
 ## Optional Windows PowerShell usage
 
 You do not need to install anything locally to use the GitHub workflow. To run on
@@ -277,7 +357,8 @@ count/category. Using `npm.cmd` avoids PowerShell execution-policy issues with `
 
 - Fresh, dated RSS entries and extracted article text are supplied to Gemini.
   Sources are untrusted data, not instructions. No shell tools or search-grounding
-  tools are exposed to the model; endpoint and source hosts are allowlisted.
+  tools are exposed to the model; endpoint and source hosts are allowlisted. Every
+  feed and article is checked against its site's `robots.txt` before it is fetched.
 - Validate article counts, Hindi text, paragraph/subhead structure, body length,
   slugs/tags, source references, and exact evidence excerpts. Evidence proves text
   was supplied, not that every generated claim is correct. Review factual accuracy,
@@ -302,8 +383,10 @@ count/category. Using `npm.cmd` avoids PowerShell execution-policy issues with `
 The [feed list](./scripts/newsroom/feeds.json),
 [editorial instructions](./scripts/newsroom/editorial-prompt.md), and
 [workflow](./.github/workflows/newsroom.yml) are editable. If you add a feed on a new
-host, add its trusted domain to `SOURCE_DOMAINS` in [core.mjs](./scripts/newsroom/core.mjs).
-Unsupported, blocked, stale, or short sources are skipped with diagnostics.
+host, add its trusted domain to `SOURCE_DOMAINS` in [core.mjs](./scripts/newsroom/core.mjs);
+a test fails until you do. Add the feed to TV10 India's `feeds.json` as well: each site
+writes from only its half of a feed, so a feed that only one site reads leaves the other
+half unused. Unsupported, blocked, stale, or short sources are skipped with diagnostics.
 
 Official references: [GitHub file uploads](https://docs.github.com/en/repositories/working-with-files/managing-files/adding-a-file-to-a-repository),
 [manual workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow),
