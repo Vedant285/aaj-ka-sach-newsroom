@@ -230,27 +230,30 @@ Worth knowing:
 
 ## Every hour: the latest news
 
-Since 1 Jan 2027 the schedule runs every hour, at 17 minutes past (`cron: '17 * * * *'`),
-and writes the latest news: one article by default, in whichever category has it. No
-category is required and none has a quota. The daily 18-article batch ran into Gemini's
-limits; an hour's single request spreads the same work across the day.
+Since 1 Jan 2027 the schedule runs every hour, at 47 minutes past in India
+(`cron: '17 * * * *'`, which GitHub reads as UTC), and writes the latest news: one article
+from every category that has a story from the last six hours, up to nine an hour. A
+category with nothing fresh sits the hour out; none is required.
 
 - Every category's feeds are read, the feeds only (about 15 seconds).
-- Categories with a story from the last six hours come first. Among them, the one whose
-  last post on the site (newsroom or hand-written, draft or published) is oldest goes
-  first, so one busy feed cannot take every hour.
-- Source articles are fetched for that category only, and Gemini is asked once. If it
-  yields nothing, the next category is tried; at most two reach Gemini in a run.
-- Drafts are named `newsroom-YYYY-MM-DD-hHH-<category>-<n>`, with the India hour. An hour
-  is written once, however often GitHub starts the workflow.
+- Categories are written in order: the one whose last post on the site (newsroom or
+  hand-written, draft or published) is oldest goes first. When Gemini's quota runs out
+  partway through an hour, the longest-waiting categories have already been served.
+- Each category fetches three source articles, and Gemini is asked once for one article.
+  A category whose article fails the checks is skipped for the hour.
+- Drafts are named `newsroom-YYYY-MM-DD-hHH-<category>-1`, with the India hour. An hour
+  writes each category once, however often GitHub starts the workflow; a later run in the
+  same hour adds only categories the hour has not had yet, up to the hourly cap.
 
-Set the repository variable `NEWSROOM_LATEST_COUNT` to `2` for two articles an hour
-(default `1`; both come from one category). More articles use more Gemini quota.
+Set the repository variable `NEWSROOM_LATEST_COUNT` to a number from `1` to `9` to cap
+the articles an hour (default `9`). Each article is at least one Gemini request: nine an
+hour is over 200 a day, more than a free Gemini quota may allow.
 
-An hour that writes nothing is a normal outcome, and the run succeeds: no readable new
-story, nothing passing the checks, Gemini's quota used up, or Gemini not answering. The
-run's summary says which. Only a real fault, such as Sanity refusing the request, fails
-the run. For a manual run, `article_count=latest` (the default) does what the schedule does.
+An hour that writes nothing is a normal outcome, and the run succeeds: no fresh readable
+story, nothing passing the checks, Gemini's quota used up, or Gemini not answering. If
+Gemini stops partway, the articles already generated are still written. The run's summary
+says what happened. Only a real fault, such as Sanity refusing the request, fails the
+run. For a manual run, `article_count=latest` (the default) does what the schedule does.
 
 ## The full batch (manual only)
 
@@ -265,7 +268,7 @@ Scheduled runs are the hourly latest news above. The `cron` line in
 
 - `NEWSROOM_ENABLED=false`: no scheduled processing (initial setting).
 - `NEWSROOM_ENABLED=true`, `NEWSROOM_PUBLISH=false`: dry-runs only.
-- Both `true`: each hour's article is written to Sanity as a draft awaiting approval.
+- Both `true`: each hour's articles are written to Sanity as drafts awaiting approval.
   Nothing reaches the website until an editor approves each one.
 
 GitHub's schedule may be delayed and public-repository inactivity can disable it.
