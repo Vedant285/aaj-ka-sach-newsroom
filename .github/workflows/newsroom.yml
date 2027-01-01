@@ -36,7 +36,8 @@ on:
         default: up
         required: true
   schedule:
-    # Every hour at 17 minutes past. Busy GitHub starts scheduled runs late and skips some.
+    # Every hour at 17 minutes past in UTC, which is 47 minutes past in India. Busy GitHub
+    # starts scheduled runs late and skips some.
     - cron: '17 * * * *'
 
 permissions:
@@ -54,7 +55,7 @@ jobs:
     env:
       NEWSROOM_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || (vars.NEWSROOM_PUBLISH == 'true' && 'publish' || 'dry-run') }}
       NEWSROOM_ARTICLE_COUNT: ${{ github.event_name == 'workflow_dispatch' && inputs.article_count || 'latest' }}
-      NEWSROOM_LATEST_COUNT: ${{ vars.NEWSROOM_LATEST_COUNT || '1' }}
+      NEWSROOM_LATEST_COUNT: ${{ vars.NEWSROOM_LATEST_COUNT || '9' }}
       NEWSROOM_CATEGORY: ${{ inputs.category || 'up' }}
     steps:
       - name: Check out repository
