@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import {
-  ArticleEvidenceError, ArticleLengthError, ArticleStructureError, ArticleValidationError, CATEGORIES, SISTER, SITE, batchPlan, batchSummary, canonicalSource,
-  characterCount, collectSources, feedItems, fetchSources, freshestFirst, hash, hourInIndia, interleaveByRank, latestCategories, latestPlan, makeDocument, parseIndex, parseRobots, portableText, postIds, quoteMatches, robotsAllowed,
-  robotsAllows, seoDescription, similarTitle, sourceSite, validateArticleCandidates, validateArticles, verifyPosts,
+  ArticleCopyError, ArticleEvidenceError, ArticleLengthError, ArticleStructureError, ArticleValidationError, CATEGORIES, COPY_RUN, HEADLINE_RUN, SISTER, SITE, batchPlan, batchSummary, canonicalSource,
+  characterCount, collectSources, copiedPassages, feedItems, fetchSources, freshestFirst, hash, hourInIndia, interleaveByRank, latestCategories, latestPlan, makeDocument, parseIndex, parseRobots, portableText, postIds, quoteMatches, robotsAllowed,
+  robotsAllows, seoDescription, sharedRun, similarTitle, sourceSite, validateArticleCandidates, validateArticles, verifyPosts,
 } from './core.mjs';
 
 // Offline only: no network, no credentials. Run with `npm test`.
@@ -15,6 +15,9 @@ test('editorial prompt advertises the same ceiling the validator enforces', asyn
   const prompt = await readFile(new URL('./editorial-prompt.md', import.meta.url), 'utf8');
   assert.match(prompt, /1,500-2,900 Unicode characters/);
   assert.match(prompt, /never more than 160/);
+  // The rewriting rules the model is told are the ones originalityErrors measures.
+  assert.ok(prompt.includes(`At most ${HEADLINE_RUN - 1} words in a row may match any source`));
+  assert.ok(prompt.includes(`At most ${COPY_RUN - 1} words in a row may match a source's text`));
 });
 
 test('similarTitle catches reworded repeats without flagging unrelated news', () => {
@@ -229,20 +232,17 @@ test('documents carry no photo and no outbound links', () => {
   assert.ok(document.body.every((block) => block.markDefs.length === 0));
 });
 
-test('every source and evidence entry carries a unique _key', () => {
-  // The Studio declares newsroom.sources and newsroom.evidence, and shows a "Missing keys"
-  // alert in place of any array of objects whose items have no _key.
-  const sources = ['a', 'b'].map((id) => ({ id, url: `https://www.bhaskar.com/${id}`, title: 'स', publishedAt: null }));
-  const evidence = [{ sourceId: 'a', quote: 'पहला' }, { sourceId: 'b', quote: 'दूसरा' }];
-  const { newsroom } = makeDocument({ ...article('up'), sources, evidence }, 0, '2026-10-01', new Date(), batchPlan(18), 1);
-  for (const list of [newsroom.sources, newsroom.evidence]) {
-    assert.equal(list.length, 2);
-    assert.ok(list.every((item) => typeof item._key === 'string' && item._key));
-    assert.equal(new Set(list.map((item) => item._key)).size, list.length);
-  }
-  // The key is added, nothing is lost: the run reads these back for its audit trail.
-  assert.deepEqual(newsroom.sources.map((item) => item.url), sources.map((source) => source.url));
-  assert.deepEqual(newsroom.evidence.map((item) => item.quote), evidence.map((item) => item.quote));
+test('a story keeps no trace of its sources, only the day and anonymous source IDs', () => {
+  // Since 1 Jan 2027 nothing in a story says where it came from, not even in the Studio's
+  // Inspect view. The hashed IDs are all a later run needs to avoid reusing a source.
+  const sources = ['a', 'b'].map((id) => ({ id, url: `https://www.bhaskar.com/story-${id}`, title: 'मूल शीर्षक', publishedAt: null }));
+  const evidence = [{ sourceId: 'a', quote: 'मूल लेख का उद्धरण' }, { sourceId: 'b', quote: 'दूसरा उद्धरण' }];
+  const written = { ...article('up'), sources, evidence };
+  const document = makeDocument(written, 0, '2026-10-01', new Date(), batchPlan(18), 1);
+  assert.deepEqual(Object.keys(document.newsroom).sort(), ['batchSize', 'day', 'sourceIds']);
+  assert.deepEqual(document.newsroom.sourceIds, written.sourceIds);
+  const stored = JSON.stringify(document);
+  for (const trace of ['bhaskar.com', 'मूल शीर्षक', 'मूल लेख का उद्धरण', 'दूसरा उद्धरण']) assert.ok(!stored.includes(trace), trace);
 });
 
 test('every category has at least one configured source and none is shared', () => {
@@ -617,4 +617,61 @@ test('an over-long body is told how much to cut', () => {
   const body = Number(caught.message.match(/body=(\d+)/)[1]);
   assert.ok(caught.message.includes(`It is ${body - 2900} characters over`));
   assert.match(caught.message, /keep all 4 of them/);
+});
+
+// A source with a real headline and text, for the rewriting checks.
+const STORY = {
+  id: 'abcdef0123456789abcdef02', url: 'https://www.amarujala.com/c',
+  title: 'मसूरी में नए साल के जश्न के दौरान मालरोड बैरियर पर बड़ा विवाद',
+  text: 'मसूरी में नए साल के जश्न के दौरान मालरोड पर लगे बैरियर को लेकर पर्यटकों और पुलिस के बीच तीखी बहस हुई। पुलिस अधिकारियों ने बताया कि भीड़ को नियंत्रित करने के लिए बैरियर लगाए गए थे और किसी को चोट नहीं आई।',
+};
+const STORY_QUOTE = 'मालरोड पर लगे बैरियर को लेकर पर्यटकों और पुलिस के बीच तीखी बहस हुई';
+const storyPayload = ({ title = 'नववर्ष की रात पर्यटकों और पुलिस में तकरार, भीड़ संभालने के इंतजाम पर सवाल', paragraphs = [] } = {}) => {
+  const payload = payloadFor(STORY_QUOTE);
+  const article = payload.articles[0];
+  Object.assign(article, { title, sourceIds: [STORY.id], evidence: [{ sourceId: STORY.id, quote: STORY_QUOTE }] });
+  let index = 0;
+  article.blocks = article.blocks.map((block) => (block.type === 'paragraph' ? { ...block, text: paragraphs[index++] ?? block.text } : block));
+  return payload;
+};
+const validateStory = (payload) => validateArticles(payload, 'uk', [STORY], [], 1);
+
+test('copying is measured in runs of seven words', () => {
+  const source = 'एक दो तीन चार पांच छह सात आठ नौ दस';
+  assert.equal(sharedRun('तीन चार पांच नया', source), 3);
+  const { share, passages } = copiedPassages('शुरू एक दो तीन चार पांच छह सात अंत', source);
+  assert.deepEqual(passages, ['एक दो तीन चार पांच छह सात']);
+  assert.equal(Math.round(share * 9), 7);
+  // Six words in a row is not yet a copied passage.
+  assert.equal(copiedPassages('एक दो तीन चार पांच छह अलग', source).share, 0);
+});
+
+test('a headline that follows a source headline goes back to be rewritten', () => {
+  assert.equal(validateStory(storyPayload()).length, 1);
+  // A new headline on the same event may share its names, just not a run of four words.
+  assert.equal(validateStory(storyPayload({ title: 'मालरोड पर बैरियर को लेकर पर्यटकों और पुलिस में बहस, मसूरी में नववर्ष की रात' })).length, 1);
+  assert.throws(
+    () => validateStory(storyPayload({ title: 'मसूरी में नए साल के जश्न के दौरान बड़ा विवाद' })),
+    (error) => error instanceof ArticleCopyError && error.message.includes(`("${STORY.title}")`) && /at most 3 words in a row/.test(error.message),
+  );
+});
+
+test('a body copied from a source goes back with the copied passages quoted', () => {
+  const [first, second] = STORY.text.split('। ');
+  const copied = storyPayload({ paragraphs: [`देहरादून: ${first}। ${'क'.repeat(300)}`, `${second} ${'क'.repeat(300)}`] });
+  assert.throws(() => validateStory(copied), (error) => error instanceof ArticleCopyError
+    && /\d+% of the body is copied word for word/.test(error.message)
+    && error.message.includes('मालरोड पर लगे बैरियर')
+    && /no more than 6 words in a row/.test(error.message));
+});
+
+test('a line saying the story came from the media goes back; officials are attributions', () => {
+  const lead = (text) => storyPayload({ paragraphs: [`देहरादून: ${text} ${'क'.repeat(380)}`] });
+  assert.throws(() => validateStory(lead('स्थानीय मीडिया रिपोर्ट के अनुसार हालात सामान्य हैं।')), (error) => error instanceof ArticleCopyError && error.message.includes('("मीडिया रिपोर्ट")'));
+  for (const phrase of ['रिपोर्ट्स के मुताबिक', 'खबरों के अनुसार', 'अखबार में छपी खबर के बाद', 'सूत्रों के हवाले से', 'प्राप्त रिपोर्ट के अनुसार']) {
+    assert.throws(() => validateStory(lead(`${phrase} हालात सामान्य हैं।`)), ArticleCopyError, phrase);
+  }
+  for (const fine of ['पुलिस के अनुसार हालात सामान्य हैं।', 'मौसम विभाग की रिपोर्ट के मुताबिक बारिश होगी।', 'सोशल मीडिया पर तस्वीरें साझा हुईं।']) {
+    assert.equal(validateStory(lead(fine)).length, 1, fine);
+  }
 });

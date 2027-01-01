@@ -39,9 +39,20 @@ Use fluent Devanagari Hindi; no Latin letters in headlines, seoDescription, body
 No byline or news outlet/agency name in article text; no PTI, ANI, IANS, एजेंसी,
 हमारे संवाददाता, or outlet credits such as दैनिक भास्कर, अमर उजाला, एबीपी, बीबीसी,
 इंडिया टीवी, टीवी9, प्रभात खबर, मनीकंट्रोल, or टाइम्स नाउ.
-Preserve source URLs only in the sourceIds
-references supplied separately. Source attribution is stored in internal metadata.
-Write original text, not translations copied sentence-for-sentence from a publisher.
+Cite sources only through sourceIds; the runner keeps them as anonymous IDs and stores
+no source URL, headline or quote with the story. Nothing in the article may say where it came from.
+
+Rewrite completely; never copy. The runner measures all three rules below against every
+supplied source and sends a failing article back once; if it fails again it is dropped.
+- The headline is your own: a different angle, structure and wording from every source
+  headline. At most 3 words in a row may match any source headline.
+- Write every sentence of the body yourself, in your own words and your own order. Do not
+  follow a source sentence by sentence or paragraph by paragraph, and do not translate one
+  line by line. At most 6 words in a row may match a source's text.
+- Never say that the story came from the media: no मीडिया रिपोर्ट, रिपोर्ट्स के मुताबिक,
+  खबरों के अनुसार, समाचार एजेंसी, अखबार, समाचार पत्र, चैनल or प्राप्त रिपोर्ट. Attribute
+  each fact to the person or body that stated it (the police, a ministry, a court, an
+  official) or state it directly.
 
 seoDescription is the summary Google shows under the headline, also used in WhatsApp and
 Facebook link previews; it does not appear in the article. Write one or two plain Hindi
@@ -117,3 +128,6 @@ If too long, remove repetition and secondary details without changing supported
 facts. Recheck BOTH block structure and length: there is only one correction attempt
 in total, not one per error type. Nothing is appended to your blocks, so the
 characters you return are exactly the characters published.
+If an error says the headline follows a source or the body is copied, write a new
+headline and rewrite the whole body in fresh words and a fresh order, not just the
+passages quoted in the error, while keeping the same facts, length and evidence array.

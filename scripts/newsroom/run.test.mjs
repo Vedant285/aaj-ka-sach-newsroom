@@ -113,6 +113,15 @@ test('one-article runs use a one-article schema', async (context) => {
   assert.equal(result.articles.length, 1);
 });
 
+test('an article that cites the media is sent back once to be rewritten', async (context) => {
+  const cited = draft(1);
+  cited.blocks[0] = { type: 'paragraph', text: `स्थानीय मीडिया रिपोर्ट के अनुसार ${paragraph}` };
+  const result = await exercise(context, [payload(cited), payload(draft(1))], 1);
+  assert.equal(result.articles.length, 1);
+  assert.equal(result.requests.length, 2);
+  assert.match(result.requests[1].correctionRequest.validationError, /came from the media \("मीडिया रिपोर्ट"\)/);
+});
+
 test('empty responses never become publishable articles', async (context) => {
   const result = await exercise(context, [payload()]);
   assert.equal(result.articles.length, 0);
@@ -387,6 +396,11 @@ test('an hourly publish run reads every feed once and writes one draft for each 
   assert.deepEqual(report.order, others);
   assert.equal(report.articles.length, 8);
   assert.ok(report.warnings.includes('This IST hour already has articles in up; writing up to 8 more in other categories'));
+  // Nothing the run leaves behind says where a story came from: not the drafts, not the
+  // report or the GitHub summary, not the documents file.
+  assert.ok(written.every((document) => Object.keys(document.newsroom).sort().join() === 'batchSize,day,sourceIds'));
+  const leftBehind = [JSON.stringify(written), ...await Promise.all(['report.json', 'report.md', 'documents.json'].map((file) => readFile(join(output, run, file), 'utf8')))].join('\n');
+  assert.ok(!/offline-hourly|\/local\/uttarakhand\/|This source text contains/.test(leftBehind));
 
   // GitHub starting the workflow again within the hour writes nothing more.
   await main(['--publish']);

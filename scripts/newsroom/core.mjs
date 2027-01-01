@@ -81,6 +81,9 @@ export class ArticleValidationError extends ArticleError {
 }
 // Latin letters, outlet credits or a byline in the published text.
 export class ArticleTextError extends ArticleError {}
+// A headline or text lifted from a source, or a line saying the story came from the media.
+// Fixing it means rewriting in new words, so the runner spends its one correction on it.
+export class ArticleCopyError extends ArticleError {}
 // A story that is already taken: its headline repeats one published or accepted earlier,
 // or its source already backs another article. Fixing it means writing a different story.
 export class ArticleRepeatError extends ArticleError {}
@@ -473,6 +476,80 @@ function quoteProblem(source, quote) {
 
 const OUTLET_CREDIT = /एजेंसी|हमारे संवाददाता|पीटीआई|एएनआई|आईएएनएस|अमर उजाला|दैनिक जागरण|दैनिक भास्कर|भास्कर|एबीपी|बीबीसी|एनडीटीवी|इंडिया टीवी|टीवी ?[9९]|प्रभात खबर|मनीकंट्रोल|टाइम्स नाउ|नवभारत टाइम्स/;
 
+// Rewritten, not lifted. On 1 Jan 2027, of one day's 45 drafts, 22 headlines were
+// near-copies of a source's headline (some the same 16-17 words) and 24 bodies had a
+// quarter or more of their words in seven-word runs copied from a source, up to 96%;
+// "write original text" in the prompt alone did nothing. A headline may share at most
+// HEADLINE_RUN - 1 words in a row with any source headline; a body may have at most
+// MAX_COPIED_SHARE of its words in COPY_RUN-word runs found in a source. Names and
+// titles rarely reach seven words, so they pass.
+export const HEADLINE_RUN = 4;
+export const COPY_RUN = 7;
+export const MAX_COPIED_SHARE = 0.06;
+// Saying the story came from the media: "स्थानीय मीडिया रिपोर्ट के अनुसार", "रिपोर्ट्स के
+// मुताबिक", a news agency, a paper or a channel. Facts are attributed to the people and
+// bodies who stated them (police, a ministry, a court, a report by a named institution).
+const MEDIA_ATTRIBUTION = /मीडिया (?:रिपोर्ट|में (?:आई|आयी|छपी))|रिपोर्ट्स के|खबरों के (?:मुताबिक|अनुसार)|समाचार एजेंसी|न्यूज़? एजेंसी|अखबार|समाचार ?पत्र|(?:समाचार|न्यूज़?) चैनल|सूत्रों के हवाले|प्राप्त रिपोर्ट/;
+
+const copyWords = (text) => quoteWords(text).split(' ').filter(Boolean);
+
+// The longest run of words two texts share in the same order.
+export function sharedRun(first, second) {
+  const left = copyWords(first);
+  const right = copyWords(second);
+  let longest = 0;
+  for (let i = 0; i < left.length; i += 1) {
+    for (let j = 0; j < right.length; j += 1) {
+      let length = 0;
+      while (i + length < left.length && j + length < right.length && left[i + length] === right[j + length]) length += 1;
+      longest = Math.max(longest, length);
+    }
+  }
+  return longest;
+}
+
+// The share of a text's words that sit in runs of `run` or more words found in the source,
+// and those copied passages, longest first.
+export function copiedPassages(text, sourceText, run = COPY_RUN) {
+  const words = copyWords(text);
+  const source = copyWords(sourceText);
+  const grams = new Set();
+  for (let i = 0; i + run <= source.length; i += 1) grams.add(source.slice(i, i + run).join(' '));
+  const copied = new Array(words.length).fill(false);
+  for (let i = 0; i + run <= words.length; i += 1) if (grams.has(words.slice(i, i + run).join(' '))) copied.fill(true, i, i + run);
+  const passages = [];
+  for (let i = 0; i < words.length; i += 1) {
+    if (!copied[i]) continue;
+    const start = i;
+    while (i < words.length && copied[i]) i += 1;
+    passages.push(words.slice(start, i).join(' '));
+  }
+  return { share: words.length ? copied.filter(Boolean).length / words.length : 0, passages: passages.sort((a, b) => b.length - a.length) };
+}
+
+// What a correction must rewrite, against every source the category was given.
+export function originalityErrors(category, title, body, sources) {
+  const errors = [];
+  const followed = sources.find((source) => source.title && (sharedRun(title, source.title) >= HEADLINE_RUN || similarTitle(title, source.title, 0.8)));
+  if (followed) {
+    errors.push(new ArticleCopyError(`${category}: the headline follows a source's headline ("${followed.title}"). Write a new headline in your own words, from a different angle and with a different structure: at most ${HEADLINE_RUN - 1} words in a row may match any source headline.`));
+  }
+  let worst = { share: 0, passages: [] };
+  for (const source of sources) {
+    const copied = copiedPassages(body, source.text ?? '');
+    if (copied.share > worst.share) worst = copied;
+  }
+  if (worst.share > MAX_COPIED_SHARE) {
+    const examples = worst.passages.slice(0, 3).map((passage) => `"${Array.from(passage).slice(0, 90).join('')}"`).join('; ');
+    errors.push(new ArticleCopyError(`${category}: ${Math.round(worst.share * 100)}% of the body is copied word for word from a source, for example ${examples}. Rewrite the whole body in your own words and your own order, keeping the same facts: no more than ${COPY_RUN - 1} words in a row may match a source.`));
+  }
+  const attribution = `${title}\n${body}`.match(MEDIA_ATTRIBUTION);
+  if (attribution) {
+    errors.push(new ArticleCopyError(`${category}: the text says the story came from the media ("${attribution[0]}"). Never mention media reports, news agencies, newspapers or channels. Attribute each fact to the person or body that stated it, such as the police, a ministry or an official, or state it directly.`));
+  }
+  return errors;
+}
+
 // The summary under the headline in Google's results and in WhatsApp and Facebook link
 // previews. It is optional: without one the website uses the story's opening lines. So a
 // description that breaks a rule is left out rather than costing the article: more than the
@@ -569,6 +646,7 @@ export function validateArticles(payload, category, sources, alreadyUsed = new S
       }
       used.add(sourceId);
     }
+    errors.push(...originalityErrors(category, article.title, body, sources));
     if (errors.length === 1) throw errors[0];
     if (errors.length > 1) throw new ArticleValidationError(errors);
     return {
@@ -626,13 +704,11 @@ export function makeDocument(article, index, day, now, plan = batchPlan(), slot 
     category: article.category, district: article.district, tags: article.tags, body: portableText(article),
     editorialStatus: 'in-review', webPriority: 60, isBreaking: false,
     publishedAt: new Date(now.getTime() - (plan.count - 1 - index) * 1000).toISOString(),
-    // Every object in a Sanity array needs a _key. Without one the Studio replaces the
-    // whole list with a "Missing keys" alert instead of showing the sources.
-    newsroom: {
-      day, batchSize: plan.count, sourceIds: article.sourceIds,
-      sources: article.sources.map((source, position) => ({ _key: `source-${position}`, ...source })),
-      evidence: article.evidence.map((item, position) => ({ _key: `evidence-${position}`, ...item })),
-    },
+    // Only what later runs need so as not to write a story twice: the day and the source
+    // IDs, one-way hashes of the source URLs. The sources themselves (headlines, URLs and
+    // quotes) are not stored in the story: since 1 Jan 2027 nothing in it says where it
+    // came from.
+    newsroom: { day, batchSize: plan.count, sourceIds: article.sourceIds },
   };
 }
 

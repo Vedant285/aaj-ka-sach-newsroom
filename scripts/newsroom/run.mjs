@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
-  CATEGORIES, LATEST_MAX, PLACE_CATEGORIES, QuotaError, ArticleStructureError, ArticleLengthError, ArticleEvidenceError, ArticleValidationError, GeminiResponseError, SISTER, assert, batchPlan, batchSummary, characterCount, collectSources, dayInIndia, feedItems, fetchSources, freshestFirst, hourInIndia, latestCategories, latestPlan, makeDocument,
+  CATEGORIES, LATEST_MAX, PLACE_CATEGORIES, QuotaError, ArticleCopyError, ArticleStructureError, ArticleLengthError, ArticleEvidenceError, ArticleValidationError, GeminiResponseError, SISTER, assert, batchPlan, batchSummary, characterCount, collectSources, dayInIndia, feedItems, fetchSources, freshestFirst, hourInIndia, latestCategories, latestPlan, makeDocument,
   postIds, requestJson, similarTitle, validateArticleCandidates, verifyPosts,
 } from './core.mjs';
 
@@ -194,7 +194,7 @@ export async function generateValidatedCategory({ config, prompt, category, sour
     }
     articles = result.articles;
     for (const failure of result.failures) await onWarning(`${category}: articles[${failure.index}]: ${failure.error.message}`);
-    const retryable = result.failures.filter(({ error }) => error instanceof ArticleStructureError || error instanceof ArticleLengthError || error instanceof ArticleEvidenceError || error instanceof ArticleValidationError);
+    const retryable = result.failures.filter(({ error }) => error instanceof ArticleStructureError || error instanceof ArticleLengthError || error instanceof ArticleEvidenceError || error instanceof ArticleCopyError || error instanceof ArticleValidationError);
     if (!retryable.length || correctionRequest || attempt === 2) break;
     const previousResponse = { articles: retryable.map(({ article }) => article), skipped: [] };
     if (JSON.stringify(previousResponse).length > 40000) break;
@@ -203,7 +203,7 @@ export async function generateValidatedCategory({ config, prompt, category, sour
       previousResponse,
     };
     requestedCount = retryable.length;
-    await onWarning(`${category}: retaining ${articles.length} validated article(s). Requesting one correction for ${requestedCount} failed article(s), including all reported length, language and evidence errors; this consumes another Gemini request.`);
+    await onWarning(`${category}: retaining ${articles.length} validated article(s). Requesting one correction for ${requestedCount} failed article(s), including all reported length, language, evidence and copying errors; this consumes another Gemini request.`);
   }
   if (articles.length < count) await onWarning(`${category}: accepted ${articles.length} of ${count} requested article(s); batch minimum is unchanged`);
   return articles;
@@ -283,6 +283,13 @@ export async function latestArticles({ plan, order, sourcesFor, generateFor, kee
   return written ? 'generated' : asked ? 'nothing-written' : 'nothing-new';
 }
 
+// What a run's report and GitHub summary say about each article: its category, headline and
+// time. Never its sources: nothing a run leaves behind says where a story came from.
+const reportArticle = (article) => ({
+  ...(article._id ? { id: article._id } : {}), category: article.category, title: article.title,
+  ...(article.publishedAt ? { publishedAt: article.publishedAt } : {}),
+});
+
 function reportMarkdown(report) {
   const safe = (value) => String(value).replace(/[\r\n|<>]/g, ' ');
   const lines = [
@@ -290,13 +297,9 @@ function reportMarkdown(report) {
     `Sister site: ${report.sister ? `${report.sister.name}, ${report.sister.posts} published post(s) from the last 14 days checked for repeats` : 'not checked'}. Feed items are split between the two sites by source ID.`, '',
     'Posts are written to Sanity as drafts awaiting approval. None reaches the website until an editor approves and publishes it in the Studio. Automated checks do not establish factual accuracy.', '',
     '| Category | Headline | Post date (UTC) |', '| --- | --- | --- |',
-    ...report.articles.map((article) => `| ${safe(article.category)} | ${safe(article.title)} | ${safe(article.publishedAt ?? 'not written')} |`),
-    '', '## Verification', '```json', JSON.stringify(report.verification ?? {}, null, 2), '```', '', '## Sources',
+    ...report.articles.map(reportArticle).map((article) => `| ${safe(article.category)} | ${safe(article.title)} | ${safe(article.publishedAt ?? 'not written')} |`),
+    '', '## Verification', '```json', JSON.stringify(report.verification ?? {}, null, 2), '```',
   ];
-  for (const article of report.articles) {
-    lines.push(`- ${safe(article.title)}`);
-    for (const source of article.sources ?? article.newsroom?.sources ?? []) lines.push(`  - Source: ${safe(source.url)}`);
-  }
   lines.push('', '## Warnings / failures', ...report.warnings.map((warning) => `- ${safe(warning)}`));
   if (report.error) lines.push(`- ${safe(report.error)}`);
   return `${lines.join('\n')}\n`;
@@ -338,7 +341,7 @@ export async function main(args = process.argv.slice(2)) {
   // whatever exists under either.
   const getBatch = (batchIds = [...ids, ...draftIds]) => client.query('*[_id in $ids]', { ids: batchIds });
   const writeReport = async () => {
-    await writeFile(resolve(output, 'report.json'), JSON.stringify(report, null, 2));
+    await writeFile(resolve(output, 'report.json'), JSON.stringify({ ...report, articles: report.articles.map(reportArticle) }, null, 2));
     await writeFile(resolve(output, 'report.md'), reportMarkdown(report));
   };
   try {
