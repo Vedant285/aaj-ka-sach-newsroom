@@ -4,7 +4,7 @@ This folder is a complete, independent GitHub Actions project. You do **not** ne
 to upload the website, Next.js app, Sanity Studio, old newsroom batches, images, or
 local environment files. It talks to Gemini and Sanity over their APIs.
 
-Manual runs default to **one article + dry-run**. No schedule is enabled
+Manual runs default to **the latest news (one article) + dry-run**. No schedule is enabled
 automatically, and the newsroom never publishes anything itself: every article it
 writes is a Sanity draft that stays off the website until an editor approves it
 (see [Approving articles](#approving-articles)). The original website folder has not
@@ -81,7 +81,7 @@ issues, screenshots, or source code, and never prefix it with `NEXT_PUBLIC_`.
 
 ## First run: write ONE article, publish NOTHING
 
-1. Open **Actions > Daily Hindi newsroom > Run workflow**.
+1. Open **Actions > Hourly Hindi newsroom > Run workflow**.
 2. Select these inputs:
 
    | Input | Choose |
@@ -181,7 +181,7 @@ it does not promote the exact article from a previous dry-run.
 
 One-article runs use IDs such as `drafts.newsroom-test-YYYY-MM-DD-up-1`. Each IST
 day/category has one such slot: once it is written, reruns report on it rather than
-creating another. These IDs do not collide with the normal daily 18-article batch.
+creating another. These IDs do not collide with the hourly or 18-article IDs.
 Recent source URLs and exact headlines, including those of drafts still waiting for
 approval, are also checked, but semantic duplicates are not guaranteed to be detected.
 
@@ -228,24 +228,48 @@ Worth knowing:
 - A dry-run has no Sanity token and cannot see drafts, so it may pick stories
   already waiting for approval. It still writes nothing.
 
-## Later: the full daily batch
+## Every hour: the latest news
 
-For a manual full run, select `article_count=18` (the script accepts only 1 or 18).
+Since 1 Jan 2027 the schedule runs every hour, at 17 minutes past (`cron: '17 * * * *'`),
+and writes the latest news: one article by default, in whichever category has it. No
+category is required and none has a quota. The daily 18-article batch ran into Gemini's
+limits; an hour's single request spreads the same work across the day.
+
+- Every category's feeds are read, the feeds only (about 15 seconds).
+- Categories with a story from the last six hours come first. Among them, the one whose
+  last post on the site (newsroom or hand-written, draft or published) is oldest goes
+  first, so one busy feed cannot take every hour.
+- Source articles are fetched for that category only, and Gemini is asked once. If it
+  yields nothing, the next category is tried; at most two reach Gemini in a run.
+- Drafts are named `newsroom-YYYY-MM-DD-hHH-<category>-<n>`, with the India hour. An hour
+  is written once, however often GitHub starts the workflow.
+
+Set the repository variable `NEWSROOM_LATEST_COUNT` to `2` for two articles an hour
+(default `1`; both come from one category). More articles use more Gemini quota.
+
+An hour that writes nothing is a normal outcome, and the run succeeds: no readable new
+story, nothing passing the checks, Gemini's quota used up, or Gemini not answering. The
+run's summary says which. Only a real fault, such as Sanity refusing the request, fails
+the run. For a manual run, `article_count=latest` (the default) does what the schedule does.
+
+## The full batch (manual only)
+
+For a manual full run, select `article_count=18`.
 The category dropdown is ignored: the script asks for two articles in each of the
 nine categories. Articles that still fail validation after their one correction are
 dropped, so a batch can be smaller than 18; it is written as long as at least one
 article passes.
 
-Scheduled runs are always the full batch, at the time set by the `cron` line in
-`.github/workflows/newsroom.yml` (GitHub reads it as UTC; India is UTC+5:30):
+Scheduled runs are the hourly latest news above. The `cron` line in
+`.github/workflows/newsroom.yml` sets when (GitHub reads it as UTC; India is UTC+5:30):
 
 - `NEWSROOM_ENABLED=false`: no scheduled processing (initial setting).
-- `NEWSROOM_ENABLED=true`, `NEWSROOM_PUBLISH=false`: daily dry-run only.
-- Both `true`: the day's articles are written to Sanity as drafts awaiting approval.
+- `NEWSROOM_ENABLED=true`, `NEWSROOM_PUBLISH=false`: dry-runs only.
+- Both `true`: each hour's article is written to Sanity as a draft awaiting approval.
   Nothing reaches the website until an editor approves each one.
 
 GitHub's schedule may be delayed and public-repository inactivity can disable it.
-Free Gemini quota does not guarantee capacity for 18 long articles/day. GitHub
+Free Gemini quota does not guarantee capacity for a full batch. GitHub
 Actions usage allowances are separate from API quotas. Your Windows computer does
 not need to stay on: the workflow uses a GitHub-hosted Ubuntu runner.
 
@@ -363,6 +387,11 @@ count/category. Using `npm.cmd` avoids PowerShell execution-policy issues with `
   slugs/tags, source references, and exact evidence excerpts. Evidence proves text
   was supplied, not that every generated claim is correct. Review factual accuracy,
   positivity and originality yourself.
+- Each story also carries an SEO description: the summary under the headline in
+  Google and in WhatsApp and Facebook previews. One over the site's 160-character
+  limit, with Latin letters or an outlet credit, or repeating the headline, is left
+  out rather than costing the story, and the website uses the opening lines instead.
+  The report's verification counts how many stories have one.
 - Text only: no photo is searched for, downloaded or uploaded, and no AI image or
   headline card is generated in its place.
 - Never publish. The runner writes only `drafts.` documents with status `in-review`
