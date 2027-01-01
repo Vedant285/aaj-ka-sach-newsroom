@@ -35,7 +35,7 @@ paragraph blocks. A heading must be its own object with type "heading"; bold tex
 inside a paragraph is not a heading block. Target 410-470 characters per paragraph
 and 2,100-2,500 characters across the complete body, including headings and separators,
 using only supported facts. Do not output a two-block outline or placeholders.
-Use fluent Devanagari Hindi; no Latin letters in headlines, body, district, or tags.
+Use fluent Devanagari Hindi; no Latin letters in headlines, seoDescription, body, district, or tags.
 No byline or news outlet/agency name in article text; no PTI, ANI, IANS, एजेंसी,
 हमारे संवाददाता, or outlet credits such as दैनिक भास्कर, अमर उजाला, एबीपी, बीबीसी,
 इंडिया टीवी, टीवी9, प्रभात खबर, मनीकंट्रोल, or टाइम्स नाउ.
@@ -43,11 +43,22 @@ Preserve source URLs only in the sourceIds
 references supplied separately. Source attribution is stored in internal metadata.
 Write original text, not translations copied sentence-for-sentence from a publisher.
 
+seoDescription is the summary Google shows under the headline, also used in WhatsApp and
+Facebook link previews; it does not appear in the article. Write one or two plain Hindi
+sentences of 110-150 characters, never more than 160, saying what happened, where and to
+whom, using only supported facts. Do not repeat the headline or copy the opening sentence,
+and use no dateline, quotation marks, or calls to action such as पढ़ें, जानें or क्लिक करें.
+A description that breaks these rules is dropped and the story goes out without one.
+tags are 3-6 short Hindi tags for the place, the people, the organisation or event, and the
+subject, each in its common spelling. Every tag links to a page of all stories with exactly
+the same tag, so never use generic words such as समाचार, खबर or ताजा खबर.
+
 Return only a JSON object of this exact shape (no Markdown fences):
 
 {
   "articles": [{
     "title": "स्रोत से समर्थित हिंदी शीर्षक",
+    "seoDescription": "क्या हुआ, कहाँ और किसके लिए, यह बताने वाला 110-150 अक्षरों का हिंदी सार।",
     "slug": "lowercase-ascii-descriptive-hyphenated-slug",
     "district": "",
     "tags": ["पहला उपयुक्त हिंदी टैग", "दूसरा उपयुक्त हिंदी टैग", "तीसरा उपयुक्त हिंदी टैग"],

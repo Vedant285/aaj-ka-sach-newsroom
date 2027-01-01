@@ -21,6 +21,7 @@ export const SITE = 'aajkasach';
 export const SISTER = { site: 'tv10', name: 'TV10 India', project: 'uh81euwc', dataset: 'production' };
 export const sourceSite = (id) => (parseInt(String(id).charAt(0), 16) < 8 ? 'aajkasach' : 'tv10');
 export const dayInIndia = (date = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+export const hourInIndia = (date = new Date()) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', hourCycle: 'h23' }).format(date);
 export function batchPlan(count = 18, category = 'up') {
   assert([1, 18].includes(count), 'Article count must be 1 or 18');
   assert(CATEGORIES.includes(category), 'Unknown newsroom category');
@@ -29,7 +30,18 @@ export function batchPlan(count = 18, category = 'up') {
   // away seventeen good articles.
   return { count, minimum: 1, categories: count === 1 ? [category] : CATEGORIES, perCategory: count === 1 ? 1 : 2, prefix: count === 1 ? 'newsroom-test' : 'newsroom' };
 }
-export const postIds = (day, plan = batchPlan()) => plan.categories.flatMap((category) => Array.from({ length: plan.perCategory }, (_, index) => `${plan.prefix}-${day}-${category}-${index + 1}`));
+// The hourly run: the latest news, up to `count` articles from one category, whichever
+// has fresh news and has waited longest (latestCategories). Its IDs carry the IST hour,
+// so each hour writes once however often GitHub starts the workflow. A day's 18-article
+// batch ran into Gemini's limits; a few requests an hour spread the same work out. Two at
+// most: they come from one category, and validateArticleCandidates takes one or two.
+export const LATEST_MAX = 2;
+export function latestPlan(count = 1, hour = hourInIndia()) {
+  assert(Number.isInteger(count) && count >= 1 && count <= LATEST_MAX, `Latest-news article count must be 1-${LATEST_MAX}`);
+  assert(/^([01]\d|2[0-3])$/.test(hour), 'Invalid IST hour');
+  return { count, minimum: 1, categories: CATEGORIES, perCategory: count, prefix: 'newsroom', hour, latest: true };
+}
+export const postIds = (day, plan = batchPlan()) => plan.categories.flatMap((category) => Array.from({ length: plan.perCategory }, (_, index) => `${plan.prefix}-${day}${plan.hour ? `-h${plan.hour}` : ''}-${category}-${index + 1}`));
 export const characterCount = (text) => Array.from(text).length;
 export const normalize = (text) => text.replace(/\s+/g, ' ').trim();
 export const plainText = (html) => normalize(load(String(html ?? '')).text());
@@ -290,6 +302,13 @@ export function interleaveByRank(perFeed, limit) {
 }
 
 export async function collectSources(feeds, now, warnings, excluded = new Set()) {
+  return fetchSources(await feedItems(feeds, now, warnings, excluded), now, warnings);
+}
+
+// What a category's feeds offer: per feed, newest first, the unused stories of this site's
+// half that robots.txt leaves open. Nothing is fetched but the feeds themselves, so the
+// hourly run can look at every category and fetch articles for one.
+export async function feedItems(feeds, now, warnings, excluded = new Set()) {
   const perFeed = [];
   const seen = new Set(excluded);
   for (const feed of feeds) {
@@ -318,6 +337,11 @@ export async function collectSources(feeds, now, warnings, excluded = new Set())
       perFeed.push(items);
     } catch (error) { warnings.push(`Feed ${new URL(url).hostname}: ${error.message}`); }
   }
+  return perFeed;
+}
+
+// Up to six readable source articles from a category's feed items.
+export async function fetchSources(perFeed, now, warnings) {
   // Round-robin by rank, not one flat date sort. A high-volume feed fills every fetch slot
   // under a date sort and a lower-volume feed on the same subject is never read at all:
   // BBC Sport crowded out Bhaskar sports completely, leaving a Hindi category sourced
@@ -355,6 +379,21 @@ export async function collectSources(feeds, now, warnings, excluded = new Set())
     if (count.ok < count.tried) warnings.push(`${host}: only ${count.ok} of ${count.tried} fetched article(s) usable (${count.reason})`);
   }
   return sources;
+}
+
+// The categories an hourly run tries, best first. A category with news from the last
+// `freshHours` comes before one without; among those, the one whose last story (written
+// by the newsroom or by hand, draft or published) is oldest goes first, so a busy feed
+// cannot take every hour; then the one with the newest story. Nothing is mandatory: a
+// category with no unused story is not listed at all. A section index's links carry no
+// date until fetched, so they make a category a candidate but not a fresh one.
+export function latestCategories(candidates, lastWritten = {}, now = new Date(), freshHours = 6) {
+  const rows = Object.entries(candidates).filter(([, items]) => items.length).map(([category, items]) => {
+    const dates = items.map((item) => Date.parse(item.publishedAt ?? '')).filter(Number.isFinite);
+    const newest = dates.length ? Math.max(...dates) : 0;
+    return { category, newest, fresh: now.getTime() - newest <= freshHours * 3_600_000, last: Date.parse(lastWritten[category] ?? '') || 0 };
+  });
+  return rows.sort((a, b) => Number(b.fresh) - Number(a.fresh) || a.last - b.last || b.newest - a.newest).map((row) => row.category);
 }
 
 // Function words carry no topic. Without dropping them, any two Hindi headlines
@@ -425,6 +464,21 @@ function quoteProblem(source, quote) {
   return `it follows the source for ${low} of its ${parts.length} words, then has "${parts[low]}" where ${next ? `the source has "${next}"` : 'the supplied text ends'}`;
 }
 
+const OUTLET_CREDIT = /एजेंसी|हमारे संवाददाता|पीटीआई|एएनआई|आईएएनएस|अमर उजाला|दैनिक जागरण|दैनिक भास्कर|भास्कर|एबीपी|बीबीसी|एनडीटीवी|इंडिया टीवी|टीवी ?[9९]|प्रभात खबर|मनीकंट्रोल|टाइम्स नाउ|नवभारत टाइम्स/;
+
+// The summary under the headline in Google's results and in WhatsApp and Facebook link
+// previews. It is optional: without one the website uses the story's opening lines. So a
+// description that breaks a rule is left out rather than costing the article: more than the
+// site's 160-character limit, Latin letters, an outlet credit, or the headline repeated.
+export function seoDescription(text, title) {
+  if (typeof text !== 'string') return undefined;
+  const description = normalize(text);
+  const length = characterCount(description);
+  if (length < 50 || length > 160 || description === normalize(String(title ?? ''))) return undefined;
+  if (/[a-z]/i.test(description) || !/[\u0900-\u097f]/.test(description) || OUTLET_CREDIT.test(description)) return undefined;
+  return description;
+}
+
 export function validateArticles(payload, category, sources, alreadyUsed = new Set(), count = 2) {
   assert(CATEGORIES.includes(category), 'Invalid category');
   assert([1, 2].includes(count), 'Expected one or two articles per category');
@@ -481,7 +535,8 @@ export function validateArticles(payload, category, sources, alreadyUsed = new S
     if (/[a-z]/i.test(visible) || !/[\u0900-\u097f]/.test(visible)) {
       errors.push(new ArticleStructureError(`${category}: article must use Devanagari, not Latin text. Rewrite Latin words in title, district, tags and block text in Devanagari. Keep slug, sourceIds and valid evidence quotes unchanged.`));
     }
-    assert(!/एजेंसी|हमारे संवाददाता|पीटीआई|एएनआई|आईएएनएस|अमर उजाला|दैनिक जागरण|दैनिक भास्कर|भास्कर|एबीपी|बीबीसी|एनडीटीवी|इंडिया टीवी|टीवी ?[9९]|प्रभात खबर|मनीकंट्रोल|टाइम्स नाउ|नवभारत टाइम्स/.test(visible), `${category}: outlet credit or byline in copy`);
+    assert(!OUTLET_CREDIT.test(visible), `${category}: outlet credit or byline in copy`);
+    const description = seoDescription(article.seoDescription, article.title);
     // Retryable and specific. "invalid source references" told us nothing when a model that
     // had been handed only off-topic sources returned an article citing none of them.
     if (!Array.isArray(article.sourceIds) || !article.sourceIds.length) {
@@ -510,7 +565,8 @@ export function validateArticles(payload, category, sources, alreadyUsed = new S
     if (errors.length === 1) throw errors[0];
     if (errors.length > 1) throw new ArticleValidationError(errors);
     return {
-      title: article.title, slug: article.slug, district: article.district, tags: article.tags,
+      title: article.title, ...(description ? { seoDescription: description } : {}),
+      slug: article.slug, district: article.district, tags: article.tags,
       blocks: article.blocks.map(({ type, text }) => ({ type, text })), category,
       sourceIds: article.sourceIds, evidence: article.evidence.filter((item) => proven.has(item)).map(({ sourceId, quote }) => ({ sourceId, quote })),
       sources: article.sourceIds.map((sourceId) => {
@@ -557,8 +613,9 @@ export function portableText(article) {
 // sets it to Approved and publishes it in the Studio.
 export function makeDocument(article, index, day, now, plan = batchPlan(), slot = index % plan.perCategory + 1) {
   return {
-    _id: `drafts.${plan.prefix}-${day}-${article.category}-${slot}`, _type: 'post',
-    title: article.title, slug: { _type: 'slug', current: `${article.slug}-${article.sourceIds[0].slice(0, 8)}` },
+    _id: `drafts.${plan.prefix}-${day}${plan.hour ? `-h${plan.hour}` : ''}-${article.category}-${slot}`, _type: 'post',
+    title: article.title, ...(article.seoDescription ? { seoDescription: article.seoDescription } : {}),
+    slug: { _type: 'slug', current: `${article.slug}-${article.sourceIds[0].slice(0, 8)}` },
     category: article.category, district: article.district, tags: article.tags, body: portableText(article),
     editorialStatus: 'in-review', webPriority: 60, isBreaking: false,
     publishedAt: new Date(now.getTime() - (plan.count - 1 - index) * 1000).toISOString(),
@@ -592,7 +649,7 @@ export function verifyPosts(posts, day, plan = batchPlan()) {
     lengths.push(length);
   }
   assert(new Set(posts.map((post) => post.slug.current)).size === posts.length, 'Duplicate slug');
-  return { count: posts.length, requested: plan.count, shortfall: plan.count - posts.length, awaitingApproval: posts.length, bylines: 0, perCategory: counts, bodyLength: { min: Math.min(...lengths), max: Math.max(...lengths), average: Math.round(lengths.reduce((sum, length) => sum + length, 0) / lengths.length) } };
+  return { count: posts.length, requested: plan.count, shortfall: plan.count - posts.length, awaitingApproval: posts.length, bylines: 0, seoDescriptions: posts.filter((post) => post.seoDescription).length, perCategory: counts, bodyLength: { min: Math.min(...lengths), max: Math.max(...lengths), average: Math.round(lengths.reduce((sum, length) => sum + length, 0) / lengths.length) } };
 }
 
 // Where an earlier run's batch stands now. Editors approve, edit and delete these posts,

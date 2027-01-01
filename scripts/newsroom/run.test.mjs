@@ -1,13 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { configuration, generateValidatedCategory, recentlyUsed, sanityClient, sisterPosts } from './run.mjs';
-import { QuotaError } from './core.mjs';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { configuration, generateValidatedCategory, keepFresh, lastWrittenByCategory, latestArticles, main, recentlyUsed, sanityClient, sisterPosts } from './run.mjs';
+import { QuotaError, hourInIndia } from './core.mjs';
 
 const quote = 'This source text contains an exact excerpt used only in offline tests.';
 const sources = [1, 2].map((index) => ({ id: `source-${index}`, text: quote }));
 const paragraph = 'यह केवल परीक्षण का पाठ है। '.repeat(17);
 const draft = (index) => ({
   title: index === 1 ? 'विद्यालय में नई पुस्तकालय सुविधा शुरू' : 'खेल प्रतियोगिता में खिलाड़ियों की शानदार जीत',
+  seoDescription: `परीक्षण के लिए लिखा गया यह सार बताता है कि लेख ${index} में क्या हुआ, कहाँ हुआ और किसके लिए हुआ।`,
   slug: `test-article-${index}`, district: '', tags: ['शिक्षा', 'विकास', 'खेल'],
   sourceIds: [`source-${index}`], evidence: [{ sourceId: `source-${index}`, quote }],
   blocks: [{ type: 'paragraph', text: paragraph }, { type: 'heading', text: 'नई सुविधा' },
@@ -34,6 +38,8 @@ async function exercise(context, responses, count = 2) {
     assert.equal(schema.properties.articles.maxItems, request.requestedArticleCount);
     assert.deepEqual(schema.properties.articles.items.properties.blocks.items.properties.type.enum, ['paragraph', 'heading', 'bullet']);
     assert.equal(schema.properties.articles.items.properties.blocks.items.properties.text.type, 'STRING');
+    assert.equal(schema.properties.articles.items.properties.seoDescription.type, 'STRING');
+    assert.ok(schema.properties.articles.items.required.includes('seoDescription'));
     // Posts are text only, so the model is never asked for photo search terms.
     assert.ok(!('imageQueries' in schema.properties.articles.items.properties) && !schema.properties.articles.items.required.includes('imageQueries'));
     requests.push(request);
@@ -66,6 +72,7 @@ test('only failed drafts are corrected and all independent errors are included',
   assert.ok(correction.alreadyUsed.includes(draft(1).title));
   assert.deepEqual(result.articles[0].blocks, draft(1).blocks);
   assert.deepEqual(result.articles[0].evidence, draft(1).evidence);
+  assert.equal(result.articles[0].seoDescription, draft(1).seoDescription);
 });
 
 test('a failed correction retains the valid sibling without another content retry', async (context) => {
@@ -174,4 +181,180 @@ test('recent headlines from both sites are carried within their caps, and every 
   assert.equal(used.size, 130 + 70 + 1);
   assert.ok(used.has('own-129') && used.has('sister-69') && used.has('sister-x'));
   assert.deepEqual(recentlyUsed([]), { used: new Set(), alreadyUsed: [], sisterTitles: new Set() });
+});
+
+test('the hourly schedule asks for the latest news, one article unless the repository variable says more', () => {
+  const hourly = configuration({ NEWSROOM_ARTICLE_COUNT: 'latest' });
+  assert.equal(hourly.latestCount, 1);
+  assert.equal(hourly.plan.latest, true);
+  assert.equal(hourly.plan.count, 1);
+  assert.equal(configuration({ NEWSROOM_ARTICLE_COUNT: 'latest', NEWSROOM_LATEST_COUNT: '2' }).plan.count, 2);
+  assert.throws(() => configuration({ NEWSROOM_ARTICLE_COUNT: 'latest', NEWSROOM_LATEST_COUNT: '3' }), /1-2/);
+  // The manual runs are unchanged.
+  assert.equal(configuration({ NEWSROOM_ARTICLE_COUNT: '18' }).latestCount, 0);
+  assert.equal(configuration({ NEWSROOM_ARTICLE_COUNT: '18' }).plan.count, 18);
+  assert.deepEqual(configuration({}).plan.categories, ['up']);
+});
+
+test('a category waits from its newest story, draft or published', () => {
+  assert.deepEqual(lastWrittenByCategory([
+    { category: 'up', createdAt: '2026-12-30T05:00:00Z' },
+    { category: 'up', createdAt: '2026-12-30T09:00:00Z' },
+    { category: 'uk', createdAt: null },
+    { title: 'श्रेणी के बिना' },
+  ]), { up: '2026-12-30T09:00:00Z' });
+});
+
+test('a repeat of a recent headline is dropped and its sources burned; a fresh one is kept and remembered', () => {
+  const used = new Set();
+  const alreadyUsed = ['उत्तराखंड में भारी बर्फबारी से रास्ते बंद'];
+  const warnings = [];
+  const repeat = { title: 'उत्तराखंड में भारी बर्फबारी से कई रास्ते बंद', sourceIds: ['a'] };
+  const fresh = { title: 'दिल्ली मेट्रो की नई लाइन पर परीक्षण शुरू', sourceIds: ['b'] };
+  assert.deepEqual(keepFresh('uk', [repeat, fresh], { alreadyUsed, used, warnings }), [fresh]);
+  assert.deepEqual([...used], ['a', 'b']);
+  assert.equal(alreadyUsed.at(-1), fresh.title);
+  assert.match(warnings[0], /^uk: skipped ".*" as a repeat of "उत्तराखंड में भारी बर्फबारी से रास्ते बंद"$/);
+});
+
+test('an hourly run tries the best category first, skips one with nothing readable, and asks Gemini about two at most', async () => {
+  const run = async ({ sourcesFor, generateFor }) => {
+    const asked = [];
+    const warnings = [];
+    const status = await latestArticles({
+      plan: { count: 2 }, order: ['sports', 'up', 'world', 'dharma'],
+      sourcesFor, warn: (warning) => warnings.push(warning), keep: (category, articles) => articles,
+      generateFor: async (category, sources, count) => { asked.push(`${category}:${count}`); return generateFor(category); },
+    });
+    return { status, asked, warnings };
+  };
+  const oneSource = async (category) => (category === 'sports' ? [] : [{ id: `${category}-1` }]);
+
+  // sports had nothing readable and cost no request; up came back empty; world wrote one.
+  let result = await run({ sourcesFor: oneSource, generateFor: (category) => (category === 'world' ? [{ title: 'विश्व' }] : []) });
+  assert.equal(result.status, 'generated');
+  assert.deepEqual(result.asked, ['up:1', 'world:1']);
+  assert.deepEqual(result.warnings, ['sports: no readable source article this hour']);
+
+  // Two empty answers end the hour: dharma is never asked.
+  result = await run({ sourcesFor: oneSource, generateFor: () => [] });
+  assert.equal(result.status, 'nothing-written');
+  assert.deepEqual(result.asked, ['up:1', 'world:1']);
+
+  result = await run({ sourcesFor: async () => [], generateFor: () => [] });
+  assert.equal(result.status, 'nothing-new');
+  assert.deepEqual(result.asked, []);
+
+  // Gemini out of quota or not answering ends the hour quietly, with the reason recorded.
+  result = await run({ sourcesFor: oneSource, generateFor: () => { throw new QuotaError('Gemini generation: daily quota exhausted or free-tier quota unavailable'); } });
+  assert.equal(result.status, 'quota-exhausted');
+  assert.deepEqual(result.asked, ['up:1']);
+  assert.match(result.warnings.at(-1), /^up: Gemini generation: daily quota exhausted/);
+  result = await run({ sourcesFor: oneSource, generateFor: () => { throw new Error('Gemini generation: HTTP 503 (The model is overloaded.)'); } });
+  assert.equal(result.status, 'gemini-unavailable');
+
+  // Anything else is a real fault and still fails the run.
+  await assert.rejects(() => run({ sourcesFor: oneSource, generateFor: () => { throw new Error('Sanity query: HTTP 500'); } }), /Sanity query: HTTP 500/);
+});
+
+test('an hourly publish run reads every feed, fetches one category, asks Gemini once and writes one draft under its hour', async (context) => {
+  const feeds = JSON.parse(await readFile(new URL('./feeds.json', import.meta.url), 'utf8'));
+  const now = Date.now();
+  const filler = 'लखनऊ में नगर निगम ने शहर की नई सड़क का काम शुरू किया है। '.repeat(25);
+  const page = `<html><head><meta property="og:title" content="सड़क"><meta property="article:published_time" content="${new Date(now - 20 * 60_000).toISOString()}"></head><body><article><p>${filler}${quote}</p></article></body></html>`;
+  // Every configured feed answers with six fresh stories on its own publisher's site.
+  const feedPages = new Map();
+  const storyCategory = new Map();
+  for (const [category, list] of Object.entries(feeds)) {
+    list.forEach((feed, index) => {
+      const url = typeof feed === 'string' ? feed : feed.index;
+      const { origin } = new URL(url);
+      const links = Array.from({ length: 6 }, (unused, n) => (typeof feed === 'string'
+        ? `${origin}/offline-hourly/${category}-${index}-${n}`
+        : `${origin}/local/uttarakhand/dehradun/news/offline-hourly-story-${index}${n}.html`));
+      for (const link of links) storyCategory.set(link, category);
+      feedPages.set(url, typeof feed === 'string'
+        ? `<?xml version="1.0"?><rss><channel>${links.map((link, n) => `<item><title>खबर ${n}</title><link>${link}</link><pubDate>${new Date(now - (n + 1) * 600_000).toUTCString()}</pubDate></item>`).join('')}</channel></rss>`
+        : `<html><body>${links.map((link) => `<a href="${new URL(link).pathname}">खबर</a>`).join('')}</body></html>`);
+    });
+  }
+  const stored = [];
+  const geminiRequests = [];
+  const feedReads = [];
+  const storyReads = [];
+  context.mock.method(globalThis, 'fetch', async (input, options = {}) => {
+    const url = new URL(input);
+    const json = (body) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
+    if (url.hostname === 'g1o8uwxq.api.sanity.io') {
+      assert.equal(options.headers.Authorization, 'Bearer offline-test-token');
+      if (url.pathname.endsWith('/data/mutate/production')) {
+        stored.push(...JSON.parse(options.body).mutations.map((mutation) => mutation.createIfNotExists));
+        return json({});
+      }
+      const query = url.searchParams.get('query');
+      if (query.startsWith('*[_id in $ids]')) return json({ result: stored.filter((document) => JSON.parse(url.searchParams.get('$ids')).includes(document._id)) });
+      return json({ result: [] });
+    }
+    if (url.hostname === 'uh81euwc.apicdn.sanity.io') return json({ result: [] });
+    if (url.hostname === 'generativelanguage.googleapis.com') {
+      const request = JSON.parse(JSON.parse(options.body).contents[0].parts[0].text);
+      geminiRequests.push(request);
+      const [source] = request.sources;
+      const article = { ...draft(1), sourceIds: [source.id], evidence: [{ sourceId: source.id, quote }] };
+      return json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify(payload(article)) }] } }] });
+    }
+    if (url.pathname === '/robots.txt') return new Response('User-agent: *\nDisallow:\n');
+    if (feedPages.has(url.href)) {
+      feedReads.push(url.href);
+      return new Response(feedPages.get(url.href));
+    }
+    if (storyCategory.has(url.href)) {
+      storyReads.push(url.href);
+      return new Response(page);
+    }
+    return new Response('Not found', { status: 404 });
+  });
+  const saved = { ...process.env };
+  const output = await mkdtemp(join(tmpdir(), 'newsroom-hourly-'));
+  context.after(async () => {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+    await rm(output, { recursive: true, force: true });
+  });
+  Object.assign(process.env, {
+    NEWSROOM_ARTICLE_COUNT: 'latest', GEMINI_API_KEY: 'offline-test-key', GEMINI_MODEL: 'offline-test-model',
+    SANITY_API_TOKEN: 'offline-test-token', NEWSROOM_REQUEST_INTERVAL_MS: '1000', NEWSROOM_OUTPUT_DIR: output,
+  });
+  delete process.env.GITHUB_STEP_SUMMARY;
+  delete process.env.NEWSROOM_LATEST_COUNT;
+  context.mock.method(console, 'log', () => {});
+  context.mock.method(console, 'warn', () => {});
+  const hour = hourInIndia();
+
+  await main(['--publish']);
+  // Nothing has been written anywhere in the fortnight, every category has news ten
+  // minutes old, so the first in the list goes first.
+  assert.equal(geminiRequests.length, 1);
+  assert.equal(geminiRequests[0].category, 'up');
+  assert.equal(geminiRequests[0].requestedArticleCount, 1);
+  assert.equal(stored.length, 1);
+  assert.match(stored[0]._id, /^drafts\.newsroom-\d{4}-\d{2}-\d{2}-h([01]\d|2[0-3])-up-1$/);
+  assert.equal(stored[0].editorialStatus, 'in-review');
+  assert.equal(stored[0].title, draft(1).title);
+  // Every feed was read once; articles were fetched for the chosen category alone.
+  const configured = Object.values(feeds).flat().map((feed) => (typeof feed === 'string' ? feed : feed.index));
+  assert.deepEqual([...feedReads].sort(), [...configured].sort());
+  assert.ok(storyReads.length >= 1 && storyReads.length <= 10, `${storyReads.length} articles fetched`);
+  assert.ok(storyReads.every((url) => storyCategory.get(url) === 'up'));
+  const [run] = await readdir(output);
+  const report = JSON.parse(await readFile(join(output, run, 'report.json'), 'utf8'));
+  assert.equal(report.status, 'awaiting-approval');
+  assert.equal(report.order[0], 'up');
+
+  // GitHub starting the workflow again within the hour writes nothing more.
+  if (hourInIndia() === hour) {
+    await main(['--publish']);
+    assert.equal(geminiRequests.length, 1);
+    assert.equal(stored.length, 1);
+  }
 });

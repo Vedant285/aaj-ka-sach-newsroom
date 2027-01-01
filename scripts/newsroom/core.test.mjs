@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import {
   ArticleEvidenceError, ArticleLengthError, ArticleStructureError, ArticleValidationError, CATEGORIES, SISTER, SITE, batchPlan, batchSummary, canonicalSource,
-  characterCount, collectSources, hash, interleaveByRank, makeDocument, parseIndex, parseRobots, portableText, postIds, quoteMatches, robotsAllowed,
-  robotsAllows, similarTitle, sourceSite, validateArticleCandidates, validateArticles, verifyPosts,
+  characterCount, collectSources, feedItems, fetchSources, hash, hourInIndia, interleaveByRank, latestCategories, latestPlan, makeDocument, parseIndex, parseRobots, portableText, postIds, quoteMatches, robotsAllowed,
+  robotsAllows, seoDescription, similarTitle, sourceSite, validateArticleCandidates, validateArticles, verifyPosts,
 } from './core.mjs';
 
 // Offline only: no network, no credentials. Run with `npm test`.
@@ -14,6 +14,7 @@ const feeds = JSON.parse(await readFile(new URL('./feeds.json', import.meta.url)
 test('editorial prompt advertises the same ceiling the validator enforces', async () => {
   const prompt = await readFile(new URL('./editorial-prompt.md', import.meta.url), 'utf8');
   assert.match(prompt, /1,500-2,900 Unicode characters/);
+  assert.match(prompt, /never more than 160/);
 });
 
 test('similarTitle catches reworded repeats without flagging unrelated news', () => {
@@ -108,10 +109,12 @@ test('daily batches cover nine categories and exclude mystery', () => {
   assert.throws(() => batchPlan(1, 'mystery'), /Unknown newsroom category/);
 });
 
-test('manual and scheduled workflows use the 18-article configuration', async () => {
+test('the schedule writes the latest news every hour; manual runs can still choose 1 or 18', async () => {
   const workflow = await readFile(new URL('../../.github/workflows/newsroom.yml', import.meta.url), 'utf8');
-  assert.match(workflow, /options:\s*\n\s*- '1'\s*\n\s*- '18'/);
-  assert.match(workflow, /inputs\.article_count \|\| '18'/);
+  assert.match(workflow, /options:\s*\n\s*- latest\s*\n\s*- '1'\s*\n\s*- '18'/);
+  assert.match(workflow, /inputs\.article_count \|\| 'latest'/);
+  assert.match(workflow, /NEWSROOM_LATEST_COUNT: \$\{\{ vars\.NEWSROOM_LATEST_COUNT \|\| '1' \}\}/);
+  assert.match(workflow, /- cron: '\d{1,2} \* \* \* \*'/);
   assert.doesNotMatch(workflow, /- mystery\b|article count is 20|Choose 20/);
 });
 
@@ -126,6 +129,76 @@ test('an 18-article run takes two from every category, whatever category was pic
     }
   }
   assert.deepEqual(postIds('2026-10-02', batchPlan(1, 'sports')), ['newsroom-test-2026-10-02-sports-1']);
+});
+
+test('an hourly run writes under its own hour, in whichever category it picks, at most once', () => {
+  const plan = latestPlan(1, '07');
+  const ids = postIds('2026-12-30', plan);
+  assert.equal(ids.length, CATEGORIES.length);
+  assert.ok(ids.includes('newsroom-2026-12-30-h07-uk-1'));
+  assert.deepEqual(postIds('2026-12-30', latestPlan(2, '23')).filter((id) => id.includes('-sports-')), ['newsroom-2026-12-30-h23-sports-1', 'newsroom-2026-12-30-h23-sports-2']);
+  // The next hour, and the old daily batch, never collide with this hour's IDs.
+  assert.ok(!postIds('2026-12-30', latestPlan(1, '08')).some((id) => ids.includes(id)));
+  assert.ok(!postIds('2026-12-30').some((id) => ids.includes(id)));
+  for (const count of [0, 3, 1.5]) assert.throws(() => latestPlan(count, '07'), /Latest-news article count must be 1-2/);
+  assert.throws(() => latestPlan(1, '24'), /Invalid IST hour/);
+  assert.equal(hourInIndia(new Date('2026-12-30T18:45:00Z')), '00');
+  assert.equal(hourInIndia(new Date('2026-12-30T06:00:00Z')), '11');
+  // The draft carries the hour, and verification holds it to the plan's one article.
+  const now = new Date('2026-12-30T01:40:00Z');
+  const first = makeDocument(article('uk'), 0, '2026-12-30', now, plan, 1);
+  assert.equal(first._id, 'drafts.newsroom-2026-12-30-h07-uk-1');
+  assert.equal(first.editorialStatus, 'in-review');
+  assert.equal(verifyPosts([first], '2026-12-30', plan).count, 1);
+  const second = makeDocument(article('uk'), 1, '2026-12-30', now, plan, 2);
+  assert.throws(() => verifyPosts([first, second], '2026-12-30', plan), /Expected 1-1 distinct batch post/);
+});
+
+test('each hour goes to a category with fresh news, the one waiting longest first; none is mandatory', () => {
+  const now = new Date('2026-12-30T10:00:00Z');
+  const at = (hoursAgo) => new Date(now.getTime() - hoursAgo * 3_600_000).toISOString();
+  const item = (hoursAgo) => ({ id: 'x', url: 'https://www.amarujala.com/x', title: 'x', publishedAt: hoursAgo === null ? null : at(hoursAgo) });
+  const candidates = {
+    up: [item(0.5), item(3)],
+    sports: [item(2)],
+    dharma: [item(5)],
+    world: [item(20)],
+    business: [],
+    // A section index: no date until the article is fetched.
+    uk: [item(null)],
+  };
+  const lastWritten = { up: at(1), sports: at(26), world: at(40), uk: at(30) };
+  // Fresh first: dharma never had a story this fortnight, sports not since yesterday, up an
+  // hour ago. Then the stale ones, longest waiting first. Business has nothing new at all.
+  assert.deepEqual(latestCategories(candidates, lastWritten, now), ['dharma', 'sports', 'up', 'world', 'uk']);
+  // Equally overdue: the fresher news goes first.
+  assert.deepEqual(latestCategories({ delhi: [item(4)], lifestyle: [item(1)] }, {}, now), ['lifestyle', 'delhi']);
+  assert.deepEqual(latestCategories({ up: [], world: [] }, {}, now), []);
+});
+
+test('reading a category\'s feeds fetches no article until that category is chosen', async (context) => {
+  const now = new Date('2026-10-17T06:00:00Z');
+  const stories = Array.from({ length: 8 }, (unused, n) => `https://hourly.abplive.com/news/offline-hourly-story-${n}`);
+  const feed = `<?xml version="1.0"?><rss><channel>${stories.map((url, n) => `<item><title>खबर ${n}</title><link>${url}</link><pubDate>${new Date(now.getTime() - (n + 1) * 60_000).toUTCString()}</pubDate></item>`).join('')}</channel></rss>`;
+  const fetched = [];
+  context.mock.method(globalThis, 'fetch', async (url) => {
+    const { pathname, href } = new URL(url);
+    fetched.push(href);
+    if (pathname === '/robots.txt') return new Response('User-agent: *\nDisallow:\n');
+    if (href === 'https://hourly.abplive.com/feed') return new Response(feed);
+    if (stories.includes(href)) return new Response(`<html><body><article><p>${'क'.repeat(1300)}</p></article></body></html>`);
+    return new Response('Not found', { status: 404 });
+  });
+  const warnings = [];
+  const mine = stories.filter((url) => sourceSite(hash(url)) === SITE);
+  const perFeed = await feedItems(['https://hourly.abplive.com/feed'], now, warnings);
+  assert.deepEqual(perFeed.flat().map((item) => item.url), mine);
+  assert.ok(perFeed.flat().every((item) => item.publishedAt && !('text' in item)));
+  assert.deepEqual(fetched, ['https://hourly.abplive.com/robots.txt', 'https://hourly.abplive.com/feed']);
+  const sources = await fetchSources(perFeed, now, warnings);
+  assert.deepEqual(sources.map((source) => source.url), mine.slice(0, 6));
+  assert.ok(sources.every((source) => source.text.length >= 1200));
+  assert.deepEqual(warnings, []);
 });
 
 test('documents carry no photo and no outbound links', () => {
@@ -412,6 +485,34 @@ test('a paraphrased quote is rejected, and the rejection is retryable', () => {
   // attempt, where a plain Error killed the category outright.
   assert.throws(() => validate('गेहूं की एक नई किस्म से पैदावार में भारी वृद्धि हुई है'), ArticleEvidenceError);
   assert.throws(() => validate(QUOTE.slice(0, 12)), ArticleEvidenceError);
+});
+
+test('an SEO description is kept when it fits, and left out, never fatal, when it does not', () => {
+  const description = 'लखनऊ के किसानों ने इस वर्ष गेहूं की नई किस्म अपनाई, जिससे पैदावार में उल्लेखनीय बढ़ोतरी दर्ज हुई।';
+  const accepted = (value, title) => {
+    const payload = payloadFor(QUOTE);
+    if (title) payload.articles[0].title = title;
+    payload.articles[0].seoDescription = value;
+    return validatePayload(payload)[0];
+  };
+  assert.equal(accepted(` ${description.replace(' ', '\n  ')}  `).seoDescription, description);
+  // Each of these costs only the description; the article itself is still accepted.
+  for (const [value, title] of [[undefined], [42], ['छोटा सार'], ['क'.repeat(161)], [`${description} NASA`],
+    [`दैनिक भास्कर के अनुसार ${description}`], [description, description]]) {
+    assert.equal('seoDescription' in accepted(value, title), false, String(value));
+  }
+  assert.equal(seoDescription('क'.repeat(49)), undefined);
+  assert.equal(seoDescription('क'.repeat(50)), 'क'.repeat(50));
+  assert.equal(seoDescription('क'.repeat(160)), 'क'.repeat(160));
+
+  const plan = batchPlan(1, 'up');
+  const now = new Date('2026-10-01T06:00:00Z');
+  const kept = makeDocument(accepted(description), 0, '2026-10-01', now, plan);
+  const omitted = makeDocument(accepted('छोटा सार'), 0, '2026-10-01', now, plan);
+  assert.equal(kept.seoDescription, description);
+  assert.equal('seoDescription' in omitted, false);
+  assert.equal(verifyPosts([kept], '2026-10-01', plan).seoDescriptions, 1);
+  assert.equal(verifyPosts([omitted], '2026-10-01', plan).seoDescriptions, 0);
 });
 
 // ABP Live as extracted: an English kicker, Hindi sentences ended with "." rather than

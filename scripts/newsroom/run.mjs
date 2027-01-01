@@ -3,18 +3,22 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
-  CATEGORIES, PLACE_CATEGORIES, QuotaError, ArticleStructureError, ArticleLengthError, ArticleEvidenceError, ArticleValidationError, GeminiResponseError, SISTER, assert, batchPlan, batchSummary, characterCount, collectSources, dayInIndia, makeDocument,
+  CATEGORIES, PLACE_CATEGORIES, QuotaError, ArticleStructureError, ArticleLengthError, ArticleEvidenceError, ArticleValidationError, GeminiResponseError, SISTER, assert, batchPlan, batchSummary, characterCount, collectSources, dayInIndia, feedItems, fetchSources, hourInIndia, latestCategories, latestPlan, makeDocument,
   postIds, requestJson, similarTitle, validateArticleCandidates, verifyPosts,
 } from './core.mjs';
 
 const ROOT = resolve(import.meta.dirname, '../..');
 
+// NEWSROOM_ARTICLE_COUNT is 'latest' for the hourly schedule (NEWSROOM_LATEST_COUNT
+// articles, 1 by default), or 1 or 18 for a manual one-article test or full daily batch.
 export function configuration(env = process.env) {
+  const latest = env.NEWSROOM_ARTICLE_COUNT === 'latest';
   const config = {
     key: env.GEMINI_API_KEY ?? '', model: env.GEMINI_MODEL ?? '',
     project: env.SANITY_PROJECT_ID || 'g1o8uwxq', dataset: env.SANITY_DATASET || 'production',
     token: env.SANITY_API_TOKEN ?? '', interval: Number(env.NEWSROOM_REQUEST_INTERVAL_MS || 15000),
-    plan: batchPlan(Number(env.NEWSROOM_ARTICLE_COUNT || 1), env.NEWSROOM_CATEGORY || 'up'),
+    latestCount: latest ? Number(env.NEWSROOM_LATEST_COUNT || 1) : 0,
+    plan: latest ? latestPlan(Number(env.NEWSROOM_LATEST_COUNT || 1)) : batchPlan(Number(env.NEWSROOM_ARTICLE_COUNT || 1), env.NEWSROOM_CATEGORY || 'up'),
   };
   assert(/^[a-z0-9]+$/.test(config.project) && /^[a-zA-Z0-9_-]+$/.test(config.dataset), 'Invalid Sanity project or dataset');
   assert(Number.isFinite(config.interval) && config.interval >= 1000 && config.interval <= 120000, 'Request interval must be 1000-120000 milliseconds');
@@ -55,8 +59,10 @@ export function sanityClient(config) {
   };
 }
 
-// Every post of the last fortnight, newest first: its headline and the sources behind it.
-const RECENT_POSTS = '*[_type == "post" && publishedAt >= $since] | order(publishedAt desc){title,"sourceIds":newsroom.sourceIds}';
+// Every post of the last fortnight, newest first: its headline and the sources behind it,
+// and its category and creation time, from which an hourly run sees how long each
+// category has waited for a story.
+const RECENT_POSTS = '*[_type == "post" && publishedAt >= $since] | order(publishedAt desc){title,"sourceIds":newsroom.sourceIds,category,"createdAt":_createdAt}';
 
 // The sister site's posts, so a story it has already run from one outlet's report is not
 // written again here from another's. Read-only: a GET to the public CDN with no token,
@@ -97,6 +103,7 @@ function articleResponseSchema(count) {
           type: 'OBJECT',
           properties: {
             title: { type: 'STRING', description: 'Hindi headline in Devanagari, with no Latin letters.' },
+            seoDescription: { type: 'STRING', description: 'Hindi summary in Devanagari for search results, 110-150 characters and never over 160, with no Latin letters.' },
             slug: { type: 'STRING', description: 'Lowercase ASCII words separated by hyphens, at most 90 characters.' },
             district: { type: 'STRING', description: 'Place in Devanagari, or an empty string.' },
             tags: { type: 'ARRAY', minItems: 3, maxItems: 6, items: { type: 'STRING', description: 'Hindi tag in Devanagari, with no Latin letters.' } },
@@ -125,7 +132,7 @@ function articleResponseSchema(count) {
               },
             },
           },
-          required: ['title', 'slug', 'district', 'tags', 'sourceIds', 'evidence', 'blocks'],
+          required: ['title', 'seoDescription', 'slug', 'district', 'tags', 'sourceIds', 'evidence', 'blocks'],
         },
       },
       skipped: { type: 'ARRAY', items: string, description: 'Explain shortages without inventing articles.' },
@@ -200,10 +207,77 @@ export async function generateValidatedCategory({ config, prompt, category, sour
   return articles;
 }
 
+// Drop near-duplicates of anything already on either site or generated earlier in this
+// run, rather than failing the category: one repeated story should not also cost the
+// fresh article next to it. A repeat's sources are burned too, so no later category in
+// the run picks the same story up again.
+export function keepFresh(category, articles, { alreadyUsed, sisterTitles = new Set(), used, warnings }) {
+  const fresh = articles.filter((article) => {
+    const clash = alreadyUsed.find((title) => similarTitle(title, article.title));
+    if (clash) {
+      warnings.push(`${category}: skipped "${article.title}" as a repeat of ${sisterTitles.has(clash) ? `${SISTER.name}'s ` : ''}"${clash}"`);
+      article.sourceIds.forEach((sourceId) => used.add(sourceId));
+    }
+    return !clash;
+  });
+  for (const article of fresh) {
+    article.sourceIds.forEach((sourceId) => used.add(sourceId));
+    alreadyUsed.push(article.title);
+  }
+  return fresh;
+}
+
+// When each category last got a story on this site, from the fortnight's posts.
+export function lastWrittenByCategory(recent) {
+  const last = {};
+  for (const post of recent) {
+    if (typeof post.category !== 'string' || typeof post.createdAt !== 'string') continue;
+    if (!last[post.category] || post.createdAt > last[post.category]) last[post.category] = post.createdAt;
+  }
+  return last;
+}
+
+// What an hourly run that writes nothing says. Each is a normal outcome, not a failure.
+const LATEST_OUTCOMES = {
+  'nothing-new': 'No category had a readable new story this hour. Nothing written; the next run looks again.',
+  'nothing-written': 'No article passed the checks this hour, or every one repeated a recent story. Nothing written; see the warnings. The next run tries again.',
+  'quota-exhausted': "Gemini's quota is used up for now. Nothing written; the next run tries again, and the daily quota resets once a day.",
+  'gemini-unavailable': 'Gemini did not answer this hour. Nothing written; the next run tries again.',
+};
+
+// The hourly run after the feeds are read: the categories in latestCategories order until
+// one yields an article. A category without a readable source article costs nothing; at
+// most two reach Gemini. Gemini being out of quota or unavailable ends the hour quietly,
+// as does an hour with nothing new: the next run tries again, and a failed run every hour
+// would only mail the repository owner. Returns the run's status.
+export async function latestArticles({ plan, order, sourcesFor, generateFor, keep, warn }) {
+  let asked = 0;
+  for (const category of order) {
+    if (asked === 2) break;
+    const sources = await sourcesFor(category);
+    if (!sources.length) {
+      warn(`${category}: no readable source article this hour`);
+      continue;
+    }
+    asked++;
+    console.log(`Generating and validating: ${category}`);
+    let articles;
+    try {
+      articles = await generateFor(category, sources, Math.min(plan.count, sources.length));
+    } catch (error) {
+      if (!(error instanceof QuotaError) && !error.message.startsWith('Gemini generation:')) throw error;
+      warn(`${category}: ${error.message}`);
+      return error instanceof QuotaError ? 'quota-exhausted' : 'gemini-unavailable';
+    }
+    if (keep(category, articles).length) return 'generated';
+  }
+  return asked ? 'nothing-written' : 'nothing-new';
+}
+
 function reportMarkdown(report) {
   const safe = (value) => String(value).replace(/[\r\n|<>]/g, ' ');
   const lines = [
-    '# Newsroom run', '', `Date (IST): ${report.day}`, `Mode: ${report.mode}`, `Requested articles: ${report.requestedCount}`, `Validated articles: ${report.articles.length}`, `Categories: ${report.categories.join(', ')}`, `Status: ${report.status}`,
+    '# Newsroom run', '', `Date (IST): ${report.day}${report.hour ? `, hour ${report.hour}` : ''}`, `Mode: ${report.mode}`, `Requested articles: ${report.requestedCount}`, `Validated articles: ${report.articles.length}`, `Categories: ${(report.order ?? report.categories).join(', ')}${report.order ? ' (in order of preference)' : ''}`, `Status: ${report.status}`,
     `Sister site: ${report.sister ? `${report.sister.name}, ${report.sister.posts} published post(s) from the last 14 days checked for repeats` : 'not checked'}. Feed items are split between the two sites by source ID.`, '',
     'Posts are written to Sanity as drafts awaiting approval. None reaches the website until an editor approves and publishes it in the Studio. Automated checks do not establish factual accuracy.', '',
     '| Category | Headline | Post date (UTC) |', '| --- | --- | --- |',
@@ -226,24 +300,28 @@ export async function main(args = process.argv.slice(2)) {
     return;
   }
   const config = configuration();
-  const plan = config.plan;
   const mode = args[0] === '--publish' ? 'publish' : 'dry-run';
   const feeds = JSON.parse(await readFile(new URL('./feeds.json', import.meta.url), 'utf8'));
   assert(CATEGORIES.every((category) => Array.isArray(feeds[category]) && feeds[category].length), 'Feed configuration must cover all active categories');
   requireGemini(config);
   if (args[0] === '--check') {
-    console.log(`Offline configuration valid: ${plan.count} article(s), categories ${plan.categories.join(', ')}. Sanity write token: ${config.token ? 'configured' : 'not configured (dry-run only)'}. Credentials and quotas were NOT tested.`);
+    console.log(`Offline configuration valid: ${config.plan.count} article(s), categories ${config.plan.categories.join(', ')}. Sanity write token: ${config.token ? 'configured' : 'not configured (dry-run only)'}. Credentials and quotas were NOT tested.`);
     return;
   }
   if (mode === 'publish') assert(config.token, 'Set SANITY_API_TOKEN before using --publish');
   const now = new Date();
   const day = dayInIndia(now);
-  const output = resolve(ROOT, 'newsroom-output', `${day}-${mode}-${Date.now()}`);
+  // An hourly run's IDs carry the hour it started in, read from the same clock as its day.
+  const plan = config.latestCount ? latestPlan(config.latestCount, hourInIndia(now)) : config.plan;
+  // NEWSROOM_OUTPUT_DIR lets the offline tests keep their reports out of the repository.
+  const output = resolve(process.env.NEWSROOM_OUTPUT_DIR || resolve(ROOT, 'newsroom-output'), `${day}${plan.hour ? `-h${plan.hour}` : ''}-${mode}-${Date.now()}`);
   await mkdir(output, { recursive: true });
-  const report = { day, mode, requestedCount: plan.count, categories: plan.categories, status: 'started', articles: [], warnings: [], verification: {} };
+  const report = { day, ...(plan.hour ? { hour: plan.hour } : {}), mode, requestedCount: plan.count, categories: plan.categories, status: 'started', articles: [], warnings: [], verification: {} };
   // The dispatch form always sends a category (the input is required), so state what the run
   // will actually cover: an 18-article run ignores that choice and takes every category.
-  console.log(plan.count === 1 ? `Plan: 1 article from ${plan.categories[0]}.` : `Plan: ${plan.count} articles, ${plan.perCategory} from each of ${plan.categories.join(', ')}. The category input applies only to a 1-article run.`);
+  console.log(plan.latest
+    ? `Plan: the latest news, up to ${plan.count} article(s) from a category with fresh stories, the one waiting longest first (IST hour ${plan.hour}).`
+    : plan.count === 1 ? `Plan: 1 article from ${plan.categories[0]}.` : `Plan: ${plan.count} articles, ${plan.perCategory} from each of ${plan.categories.join(', ')}. The category input applies only to a 1-article run.`);
   const client = sanityClient(config);
   const ids = postIds(day, plan);
   const draftIds = ids.map((id) => `drafts.${id}`);
@@ -260,7 +338,9 @@ export async function main(args = process.argv.slice(2)) {
       report.articles = existing.posts;
       report.verification = { published: existing.published, drafts: existing.drafts };
       report.status = 'already-written';
-      console.log(`This IST day already has a batch: ${existing.published} published by an editor, ${existing.drafts} still draft(s). No generation or writes performed; a smaller batch is not topped up.`);
+      console.log(plan.latest
+        ? `This IST hour already has its article(s): ${existing.published} published by an editor, ${existing.drafts} still draft(s). Nothing written.`
+        : `This IST day already has a batch: ${existing.published} published by an editor, ${existing.drafts} still draft(s). No generation or writes performed; a smaller batch is not topped up.`);
       return;
     }
     // Fourteen days, not three. parseFeed already drops items older than 48 hours, so a
@@ -282,73 +362,87 @@ export async function main(args = process.argv.slice(2)) {
     }
     const { used, alreadyUsed, sisterTitles } = recentlyUsed(recent, sister);
     const prompt = await readFile(new URL('./editorial-prompt.md', import.meta.url), 'utf8');
-    const pools = {};
-    const feedCategories = [...new Set([...plan.categories, 'others'])];
-    for (const category of feedCategories) {
-      console.log(`Collecting sources: ${category}`);
-      pools[category] = await collectSources(feeds[category], now, report.warnings, used);
-    }
     let lastRequest = 0;
-    for (const category of plan.categories) {
-      try {
-        const local = pools[category].filter((source) => !used.has(source.id));
-        if (!local.length && pools[category].length) report.warnings.push(`${category}: all ${pools[category].length} recent source(s) were already used by a post from the last 14 days; the feed has published nothing new since the last run`);
-        // General news is a safety net for a category whose own feeds ran dry, not routine
-        // filler. It used to be merged unconditionally and the list padded to 8, which is how
-        // national stories (electoral rolls, SIR) ended up published under lifestyle.
-        // Only a place category may draw on it: editorial-prompt.md tells the model that a
-        // national story with real bearing on up/uk/delhi is acceptable but that general news
-        // is NOT a substitute under a topic category. Topping lifestyle up with politics
-        // therefore spends a Gemini request to be refused, and the refusal arrives as a
-        // malformed article rather than a clean skip.
-        const fallback = local.length >= plan.perCategory + 2 || !PLACE_CATEGORIES.has(category) ? []
-          : [...(pools.others ?? []), ...(pools.world ?? [])].filter((source) => !used.has(source.id));
-        if (fallback.length) report.warnings.push(`${category}: only ${local.length} on-topic source(s); topped up from general news`);
-        const sources = [...new Map([...local, ...fallback].map((source) => [source.id, source])).values()].slice(0, 8);
-        assert(sources.length, `${category}: insufficient recent, readable sources (${local.length} on-topic${PLACE_CATEGORIES.has(category) ? `, ${fallback.length} general-news fallback` : '; topic categories take no general-news fallback'})`);
-        // A source backs one article at most, and this site reads only its half of every
-        // feed, so a thin day can leave a single source. Ask for one article then, not none.
-        const count = Math.min(plan.perCategory, sources.length);
-        if (count < plan.perCategory) report.warnings.push(`${category}: only ${sources.length} usable source(s), so asking for ${count} article(s) instead of ${plan.perCategory}`);
-        console.log(`Generating and validating: ${category}`);
-        const articles = await generateValidatedCategory({
-          config, prompt, category, sources, alreadyUsed, used, count,
-          beforeRequest: async () => {
-            await sleep(Math.max(0, config.interval - (Date.now() - lastRequest)));
-            lastRequest = Date.now();
-          },
-          onWarning: async (warning) => {
-            report.warnings.push(warning);
-            console.warn(warning);
-            await writeReport();
-          },
-        });
-        assert(articles.length, `${category}: no articles passed validation`);
-        // Drop near-duplicates of anything already on either site or generated earlier in
-        // this batch, rather than failing the category: one repeated story should not also
-        // cost the fresh article next to it.
-        const fresh = articles.filter((article) => {
-          const clash = alreadyUsed.find((title) => similarTitle(title, article.title));
-          if (clash) {
-            report.warnings.push(`${category}: skipped "${article.title}" as a repeat of ${sisterTitles.has(clash) ? `${SISTER.name}'s ` : ''}"${clash}"`);
-            // Burn the sources too, so a later category cannot pick the same story up again.
-            article.sourceIds.forEach((sourceId) => used.add(sourceId));
-          }
-          return !clash;
-        });
-        assert(fresh.length, `${category}: every generated headline repeats a recent article`);
-        for (const article of fresh) {
-          article.sourceIds.forEach((sourceId) => used.add(sourceId));
-          alreadyUsed.push(article.title);
-          report.articles.push(article);
-        }
-      } catch (error) {
-        const warning = error.message.startsWith(`${category}:`) ? error.message : `${category}: ${error.message}`;
+    const generateFor = (category, sources, count) => generateValidatedCategory({
+      config, prompt, category, sources, alreadyUsed, used, count,
+      beforeRequest: async () => {
+        await sleep(Math.max(0, config.interval - (Date.now() - lastRequest)));
+        lastRequest = Date.now();
+      },
+      onWarning: async (warning) => {
         report.warnings.push(warning);
         console.warn(warning);
-        if (error instanceof QuotaError || error.message.startsWith('Gemini generation:')) throw error;
+        await writeReport();
+      },
+    });
+    const keep = (category, articles) => {
+      const fresh = keepFresh(category, articles, { alreadyUsed, sisterTitles, used, warnings: report.warnings });
+      report.articles.push(...fresh);
+      return fresh;
+    };
+    if (plan.latest) {
+      const perFeed = {};
+      for (const category of CATEGORIES) {
+        console.log(`Reading feeds: ${category}`);
+        perFeed[category] = await feedItems(feeds[category], now, report.warnings, used);
       }
-      await writeReport();
+      report.order = latestCategories(Object.fromEntries(CATEGORIES.map((category) => [category, perFeed[category].flat()])), lastWrittenByCategory(recent), now);
+      const status = await latestArticles({
+        plan, order: report.order, generateFor, keep,
+        sourcesFor: (category) => {
+          console.log(`Collecting sources: ${category}`);
+          return fetchSources(perFeed[category], now, report.warnings);
+        },
+        warn: (warning) => {
+          report.warnings.push(warning);
+          console.warn(warning);
+        },
+      });
+      if (status !== 'generated') {
+        report.status = status;
+        console.log(LATEST_OUTCOMES[status]);
+        return;
+      }
+    } else {
+      const pools = {};
+      const feedCategories = [...new Set([...plan.categories, 'others'])];
+      for (const category of feedCategories) {
+        console.log(`Collecting sources: ${category}`);
+        pools[category] = await collectSources(feeds[category], now, report.warnings, used);
+      }
+      for (const category of plan.categories) {
+        try {
+          const local = pools[category].filter((source) => !used.has(source.id));
+          if (!local.length && pools[category].length) report.warnings.push(`${category}: all ${pools[category].length} recent source(s) were already used by a post from the last 14 days; the feed has published nothing new since the last run`);
+          // General news is a safety net for a category whose own feeds ran dry, not routine
+          // filler. It used to be merged unconditionally and the list padded to 8, which is how
+          // national stories (electoral rolls, SIR) ended up published under lifestyle.
+          // Only a place category may draw on it: editorial-prompt.md tells the model that a
+          // national story with real bearing on up/uk/delhi is acceptable but that general news
+          // is NOT a substitute under a topic category. Topping lifestyle up with politics
+          // therefore spends a Gemini request to be refused, and the refusal arrives as a
+          // malformed article rather than a clean skip.
+          const fallback = local.length >= plan.perCategory + 2 || !PLACE_CATEGORIES.has(category) ? []
+            : [...(pools.others ?? []), ...(pools.world ?? [])].filter((source) => !used.has(source.id));
+          if (fallback.length) report.warnings.push(`${category}: only ${local.length} on-topic source(s); topped up from general news`);
+          const sources = [...new Map([...local, ...fallback].map((source) => [source.id, source])).values()].slice(0, 8);
+          assert(sources.length, `${category}: insufficient recent, readable sources (${local.length} on-topic${PLACE_CATEGORIES.has(category) ? `, ${fallback.length} general-news fallback` : '; topic categories take no general-news fallback'})`);
+          // A source backs one article at most, and this site reads only its half of every
+          // feed, so a thin day can leave a single source. Ask for one article then, not none.
+          const count = Math.min(plan.perCategory, sources.length);
+          if (count < plan.perCategory) report.warnings.push(`${category}: only ${sources.length} usable source(s), so asking for ${count} article(s) instead of ${plan.perCategory}`);
+          console.log(`Generating and validating: ${category}`);
+          const articles = await generateFor(category, sources, count);
+          assert(articles.length, `${category}: no articles passed validation`);
+          assert(keep(category, articles).length, `${category}: every generated headline repeats a recent article`);
+        } catch (error) {
+          const warning = error.message.startsWith(`${category}:`) ? error.message : `${category}: ${error.message}`;
+          report.warnings.push(warning);
+          console.warn(warning);
+          if (error instanceof QuotaError || error.message.startsWith('Gemini generation:')) throw error;
+        }
+        await writeReport();
+      }
     }
     assert(report.articles.length >= plan.minimum, `Batch too small: got ${report.articles.length} validated article(s), need at least ${plan.minimum} of ${plan.count}. No posts written. See report.`);
     if (report.articles.length < plan.count) report.warnings.push(`Writing ${report.articles.length} of ${plan.count} articles; ${plan.count - report.articles.length} slot(s) had no usable source or failed validation.`);
