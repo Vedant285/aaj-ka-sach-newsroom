@@ -3,22 +3,24 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
-  CATEGORIES, PLACE_CATEGORIES, QuotaError, ArticleStructureError, ArticleLengthError, ArticleEvidenceError, ArticleValidationError, GeminiResponseError, SISTER, assert, batchPlan, batchSummary, characterCount, collectSources, dayInIndia, feedItems, fetchSources, hourInIndia, latestCategories, latestPlan, makeDocument,
+  CATEGORIES, LATEST_MAX, PLACE_CATEGORIES, QuotaError, ArticleStructureError, ArticleLengthError, ArticleEvidenceError, ArticleValidationError, GeminiResponseError, SISTER, assert, batchPlan, batchSummary, characterCount, collectSources, dayInIndia, feedItems, fetchSources, freshestFirst, hourInIndia, latestCategories, latestPlan, makeDocument,
   postIds, requestJson, similarTitle, validateArticleCandidates, verifyPosts,
 } from './core.mjs';
 
 const ROOT = resolve(import.meta.dirname, '../..');
 
-// NEWSROOM_ARTICLE_COUNT is 'latest' for the hourly schedule (NEWSROOM_LATEST_COUNT
-// articles, 1 by default), or 1 or 18 for a manual one-article test or full daily batch.
+// NEWSROOM_ARTICLE_COUNT is 'latest' for the hourly schedule (one article from each
+// category with fresh news, at most NEWSROOM_LATEST_COUNT, all nine by default), or 1 or
+// 18 for a manual one-article test or full daily batch.
 export function configuration(env = process.env) {
   const latest = env.NEWSROOM_ARTICLE_COUNT === 'latest';
+  const latestCount = latest ? Number(env.NEWSROOM_LATEST_COUNT || LATEST_MAX) : 0;
   const config = {
     key: env.GEMINI_API_KEY ?? '', model: env.GEMINI_MODEL ?? '',
     project: env.SANITY_PROJECT_ID || 'g1o8uwxq', dataset: env.SANITY_DATASET || 'production',
     token: env.SANITY_API_TOKEN ?? '', interval: Number(env.NEWSROOM_REQUEST_INTERVAL_MS || 15000),
-    latestCount: latest ? Number(env.NEWSROOM_LATEST_COUNT || 1) : 0,
-    plan: latest ? latestPlan(Number(env.NEWSROOM_LATEST_COUNT || 1)) : batchPlan(Number(env.NEWSROOM_ARTICLE_COUNT || 1), env.NEWSROOM_CATEGORY || 'up'),
+    latestCount,
+    plan: latest ? latestPlan(latestCount) : batchPlan(Number(env.NEWSROOM_ARTICLE_COUNT || 1), env.NEWSROOM_CATEGORY || 'up'),
   };
   assert(/^[a-z0-9]+$/.test(config.project) && /^[a-zA-Z0-9_-]+$/.test(config.dataset), 'Invalid Sanity project or dataset');
   assert(Number.isFinite(config.interval) && config.interval >= 1000 && config.interval <= 120000, 'Request interval must be 1000-120000 milliseconds');
@@ -239,21 +241,24 @@ export function lastWrittenByCategory(recent) {
 
 // What an hourly run that writes nothing says. Each is a normal outcome, not a failure.
 const LATEST_OUTCOMES = {
-  'nothing-new': 'No category had a readable new story this hour. Nothing written; the next run looks again.',
+  'nothing-new': 'No category had a fresh, readable story this hour. Nothing written; the next run looks again.',
   'nothing-written': 'No article passed the checks this hour, or every one repeated a recent story. Nothing written; see the warnings. The next run tries again.',
   'quota-exhausted': "Gemini's quota is used up for now. Nothing written; the next run tries again, and the daily quota resets once a day.",
   'gemini-unavailable': 'Gemini did not answer this hour. Nothing written; the next run tries again.',
 };
 
-// The hourly run after the feeds are read: the categories in latestCategories order until
-// one yields an article. A category without a readable source article costs nothing; at
-// most two reach Gemini. Gemini being out of quota or unavailable ends the hour quietly,
-// as does an hour with nothing new: the next run tries again, and a failed run every hour
-// would only mail the repository owner. Returns the run's status.
+// The hourly run after the feeds are read: one article from each category in
+// latestCategories order, until the plan's count is reached. A category without a readable
+// source article, or whose article fails the checks, is skipped for the hour. Gemini being
+// out of quota or unavailable ends the run: what was already written is kept, and if
+// nothing was, the hour ends quietly, as does an hour with nothing new. The next run tries
+// again, and a failed run every hour would only mail the repository owner. Returns the
+// run's status.
 export async function latestArticles({ plan, order, sourcesFor, generateFor, keep, warn }) {
   let asked = 0;
+  let written = 0;
   for (const category of order) {
-    if (asked === 2) break;
+    if (written === plan.count) break;
     const sources = await sourcesFor(category);
     if (!sources.length) {
       warn(`${category}: no readable source article this hour`);
@@ -263,15 +268,19 @@ export async function latestArticles({ plan, order, sourcesFor, generateFor, kee
     console.log(`Generating and validating: ${category}`);
     let articles;
     try {
-      articles = await generateFor(category, sources, Math.min(plan.count, sources.length));
+      articles = await generateFor(category, sources, 1);
     } catch (error) {
       if (!(error instanceof QuotaError) && !error.message.startsWith('Gemini generation:')) throw error;
       warn(`${category}: ${error.message}`);
+      if (written) {
+        warn(`Gemini stopped after ${written} article(s); those are written, the remaining categories wait for the next run`);
+        return 'generated';
+      }
       return error instanceof QuotaError ? 'quota-exhausted' : 'gemini-unavailable';
     }
-    if (keep(category, articles).length) return 'generated';
+    written += keep(category, articles).length;
   }
-  return asked ? 'nothing-written' : 'nothing-new';
+  return written ? 'generated' : asked ? 'nothing-written' : 'nothing-new';
 }
 
 function reportMarkdown(report) {
@@ -320,7 +329,7 @@ export async function main(args = process.argv.slice(2)) {
   // The dispatch form always sends a category (the input is required), so state what the run
   // will actually cover: an 18-article run ignores that choice and takes every category.
   console.log(plan.latest
-    ? `Plan: the latest news, up to ${plan.count} article(s) from a category with fresh stories, the one waiting longest first (IST hour ${plan.hour}).`
+    ? `Plan: the latest news, one article from each category with a story from the last six hours, up to ${plan.count}, the longest waiting first (IST hour ${plan.hour}).`
     : plan.count === 1 ? `Plan: 1 article from ${plan.categories[0]}.` : `Plan: ${plan.count} articles, ${plan.perCategory} from each of ${plan.categories.join(', ')}. The category input applies only to a 1-article run.`);
   const client = sanityClient(config);
   const ids = postIds(day, plan);
@@ -334,15 +343,21 @@ export async function main(args = process.argv.slice(2)) {
   };
   try {
     const existing = batchSummary(await getBatch());
-    if (existing.posts.length) {
+    // An hourly run fills in the categories this hour has not had yet, up to the plan's
+    // count: an earlier run in the hour may have stopped at Gemini's quota, or found fewer
+    // categories fresh. A batch or one-article run is written once and never topped up.
+    const taken = new Set(plan.latest ? existing.posts.map((post) => post.category) : []);
+    const remaining = plan.count - taken.size;
+    if (existing.posts.length && (!plan.latest || remaining <= 0)) {
       report.articles = existing.posts;
       report.verification = { published: existing.published, drafts: existing.drafts };
       report.status = 'already-written';
       console.log(plan.latest
-        ? `This IST hour already has its article(s): ${existing.published} published by an editor, ${existing.drafts} still draft(s). Nothing written.`
+        ? `This IST hour already has its ${existing.posts.length} article(s): ${existing.published} published by an editor, ${existing.drafts} still draft(s). Nothing written.`
         : `This IST day already has a batch: ${existing.published} published by an editor, ${existing.drafts} still draft(s). No generation or writes performed; a smaller batch is not topped up.`);
       return;
     }
+    if (taken.size) report.warnings.push(`This IST hour already has articles in ${[...taken].join(', ')}; writing up to ${remaining} more in other categories`);
     // Fourteen days, not three. parseFeed already drops items older than 48 hours, so a
     // repeat of the same URL was never possible past 72 hours anyway; the long window
     // exists for headlines — the same story picked up later by a different outlet.
@@ -386,12 +401,14 @@ export async function main(args = process.argv.slice(2)) {
         console.log(`Reading feeds: ${category}`);
         perFeed[category] = await feedItems(feeds[category], now, report.warnings, used);
       }
-      report.order = latestCategories(Object.fromEntries(CATEGORIES.map((category) => [category, perFeed[category].flat()])), lastWrittenByCategory(recent), now);
+      report.order = latestCategories(Object.fromEntries(CATEGORIES.map((category) => [category, perFeed[category].flat()])), lastWrittenByCategory(recent), now)
+        .filter((category) => !taken.has(category));
       const status = await latestArticles({
-        plan, order: report.order, generateFor, keep,
+        plan: { ...plan, count: remaining }, order: report.order, generateFor, keep,
         sourcesFor: (category) => {
           console.log(`Collecting sources: ${category}`);
-          return fetchSources(perFeed[category], now, report.warnings);
+          // The three newest stories for one article: an hour reads up to nine categories.
+          return fetchSources(freshestFirst(perFeed[category]), now, report.warnings, 3);
         },
         warn: (warning) => {
           report.warnings.push(warning);
@@ -462,7 +479,10 @@ export async function main(args = process.argv.slice(2)) {
       return;
     }
     assert(dayInIndia() === day, 'IST date changed during the run; refusing to write');
-    assert((await getBatch()).length === 0, 'Another run created this batch; rerun to see where it stands instead');
+    // An hourly run may be adding to its hour, so only its own IDs must still be free; a
+    // batch must still have none of its day's.
+    const writing = documents.map((document) => document._id);
+    assert((await getBatch(plan.latest ? [...writing, ...writing.map((id) => id.slice('drafts.'.length))] : undefined)).length === 0, 'Another run created this batch; rerun to see where it stands instead');
     const slugConflicts = await client.query('*[_type == "post" && slug.current in $slugs]{_id}', { slugs: documents.map((document) => document.slug.current) });
     assert(slugConflicts.length === 0, 'An article slug already exists; inspect the conflict before writing');
     try { await client.createDrafts(documents); }
@@ -470,7 +490,7 @@ export async function main(args = process.argv.slice(2)) {
     let created = [];
     for (let attempt = 0; attempt < 3; attempt++) {
       await sleep(2000);
-      created = await getBatch(draftIds);
+      created = await getBatch(writing);
       if (created.length === documents.length) break;
     }
     report.verification = verifyPosts(created, day, plan);

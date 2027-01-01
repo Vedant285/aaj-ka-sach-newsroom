@@ -30,16 +30,15 @@ export function batchPlan(count = 18, category = 'up') {
   // away seventeen good articles.
   return { count, minimum: 1, categories: count === 1 ? [category] : CATEGORIES, perCategory: count === 1 ? 1 : 2, prefix: count === 1 ? 'newsroom-test' : 'newsroom' };
 }
-// The hourly run: the latest news, up to `count` articles from one category, whichever
-// has fresh news and has waited longest (latestCategories). Its IDs carry the IST hour,
-// so each hour writes once however often GitHub starts the workflow. A day's 18-article
-// batch ran into Gemini's limits; a few requests an hour spread the same work out. Two at
-// most: they come from one category, and validateArticleCandidates takes one or two.
-export const LATEST_MAX = 2;
-export function latestPlan(count = 1, hour = hourInIndia()) {
+// The hourly run: the latest news, one article from every category that has a story from
+// the last few hours (latestCategories), up to `count`. Its IDs carry the IST hour, so each
+// hour writes once however often GitHub starts the workflow. One article per category, as
+// validateArticleCandidates takes one or two and variety matters more than depth.
+export const LATEST_MAX = CATEGORIES.length;
+export function latestPlan(count = LATEST_MAX, hour = hourInIndia()) {
   assert(Number.isInteger(count) && count >= 1 && count <= LATEST_MAX, `Latest-news article count must be 1-${LATEST_MAX}`);
   assert(/^([01]\d|2[0-3])$/.test(hour), 'Invalid IST hour');
-  return { count, minimum: 1, categories: CATEGORIES, perCategory: count, prefix: 'newsroom', hour, latest: true };
+  return { count, minimum: 1, categories: CATEGORIES, perCategory: 1, prefix: 'newsroom', hour, latest: true };
 }
 export const postIds = (day, plan = batchPlan()) => plan.categories.flatMap((category) => Array.from({ length: plan.perCategory }, (_, index) => `${plan.prefix}-${day}${plan.hour ? `-h${plan.hour}` : ''}-${category}-${index + 1}`));
 export const characterCount = (text) => Array.from(text).length;
@@ -340,8 +339,9 @@ export async function feedItems(feeds, now, warnings, excluded = new Set()) {
   return perFeed;
 }
 
-// Up to six readable source articles from a category's feed items.
-export async function fetchSources(perFeed, now, warnings) {
+// Up to `keep` readable source articles from a category's feed items: six for a batch
+// category's two articles, fewer for an hourly run's one, which reads every category.
+export async function fetchSources(perFeed, now, warnings, keep = 6) {
   // Round-robin by rank, not one flat date sort. A high-volume feed fills every fetch slot
   // under a date sort and a lower-volume feed on the same subject is never read at all:
   // BBC Sport crowded out Bhaskar sports completely, leaving a Hindi category sourced
@@ -369,7 +369,7 @@ export async function fetchSources(perFeed, now, warnings) {
       }
       sources.push({ ...source, title, publishedAt, text: extractArticle(body) });
       count.ok++;
-      if (sources.length === 6) break;
+      if (sources.length === keep) break;
     } catch (error) { count.reason = error.message; }
   }
   // One line per publisher, not one per article. Eight separate "insufficient readable
@@ -381,19 +381,26 @@ export async function fetchSources(perFeed, now, warnings) {
   return sources;
 }
 
-// The categories an hourly run tries, best first. A category with news from the last
-// `freshHours` comes before one without; among those, the one whose last story (written
-// by the newsroom or by hand, draft or published) is oldest goes first, so a busy feed
-// cannot take every hour; then the one with the newest story. Nothing is mandatory: a
-// category with no unused story is not listed at all. A section index's links carry no
-// date until fetched, so they make a category a candidate but not a fresh one.
+// The categories an hourly run writes for, in order: each one with an unused story from the
+// last `freshHours`, the one whose last story on the site (written by the newsroom or by
+// hand, draft or published) is oldest first, then the one with the newest story. Order
+// matters when Gemini's quota runs out partway: the longest-waiting are served first. A
+// category with nothing fresh sits the hour out. A section index's links carry no date
+// until fetched, so on their own they never make a category fresh.
 export function latestCategories(candidates, lastWritten = {}, now = new Date(), freshHours = 6) {
-  const rows = Object.entries(candidates).filter(([, items]) => items.length).map(([category, items]) => {
+  const rows = Object.entries(candidates).flatMap(([category, items]) => {
     const dates = items.map((item) => Date.parse(item.publishedAt ?? '')).filter(Number.isFinite);
     const newest = dates.length ? Math.max(...dates) : 0;
-    return { category, newest, fresh: now.getTime() - newest <= freshHours * 3_600_000, last: Date.parse(lastWritten[category] ?? '') || 0 };
+    return now.getTime() - newest <= freshHours * 3_600_000 ? [{ category, newest, last: Date.parse(lastWritten[category] ?? '') || 0 }] : [];
   });
-  return rows.sort((a, b) => Number(b.fresh) - Number(a.fresh) || a.last - b.last || b.newest - a.newest).map((row) => row.category);
+  return rows.sort((a, b) => a.last - b.last || b.newest - a.newest).map((row) => row.category);
+}
+
+// An hourly category's feed items newest first, whichever feed they came from, as one list
+// for fetchSources: the latest news rather than each feed's turn. Undated section-index
+// links go last; their date is checked when they are fetched.
+export function freshestFirst(perFeed) {
+  return [perFeed.flat().sort((a, b) => (b.publishedAt ?? '').localeCompare(a.publishedAt ?? ''))];
 }
 
 // Function words carry no topic. Without dropping them, any two Hindi headlines

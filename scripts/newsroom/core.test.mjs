@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import {
   ArticleEvidenceError, ArticleLengthError, ArticleStructureError, ArticleValidationError, CATEGORIES, SISTER, SITE, batchPlan, batchSummary, canonicalSource,
-  characterCount, collectSources, feedItems, fetchSources, hash, hourInIndia, interleaveByRank, latestCategories, latestPlan, makeDocument, parseIndex, parseRobots, portableText, postIds, quoteMatches, robotsAllowed,
+  characterCount, collectSources, feedItems, fetchSources, freshestFirst, hash, hourInIndia, interleaveByRank, latestCategories, latestPlan, makeDocument, parseIndex, parseRobots, portableText, postIds, quoteMatches, robotsAllowed,
   robotsAllows, seoDescription, similarTitle, sourceSite, validateArticleCandidates, validateArticles, verifyPosts,
 } from './core.mjs';
 
@@ -113,7 +113,7 @@ test('the schedule writes the latest news every hour; manual runs can still choo
   const workflow = await readFile(new URL('../../.github/workflows/newsroom.yml', import.meta.url), 'utf8');
   assert.match(workflow, /options:\s*\n\s*- latest\s*\n\s*- '1'\s*\n\s*- '18'/);
   assert.match(workflow, /inputs\.article_count \|\| 'latest'/);
-  assert.match(workflow, /NEWSROOM_LATEST_COUNT: \$\{\{ vars\.NEWSROOM_LATEST_COUNT \|\| '1' \}\}/);
+  assert.match(workflow, /NEWSROOM_LATEST_COUNT: \$\{\{ vars\.NEWSROOM_LATEST_COUNT \|\| '9' \}\}/);
   assert.match(workflow, /- cron: '\d{1,2} \* \* \* \*'/);
   assert.doesNotMatch(workflow, /- mystery\b|article count is 20|Choose 20/);
 });
@@ -131,30 +131,31 @@ test('an 18-article run takes two from every category, whatever category was pic
   assert.deepEqual(postIds('2026-10-02', batchPlan(1, 'sports')), ['newsroom-test-2026-10-02-sports-1']);
 });
 
-test('an hourly run writes under its own hour, in whichever category it picks, at most once', () => {
-  const plan = latestPlan(1, '07');
+test('an hourly run writes under its own hour, one article per category at most', () => {
+  const plan = latestPlan(9, '07');
   const ids = postIds('2026-12-30', plan);
-  assert.equal(ids.length, CATEGORIES.length);
-  assert.ok(ids.includes('newsroom-2026-12-30-h07-uk-1'));
-  assert.deepEqual(postIds('2026-12-30', latestPlan(2, '23')).filter((id) => id.includes('-sports-')), ['newsroom-2026-12-30-h23-sports-1', 'newsroom-2026-12-30-h23-sports-2']);
+  assert.deepEqual(ids, CATEGORIES.map((category) => `newsroom-2026-12-30-h07-${category}-1`));
+  assert.equal(latestPlan(undefined, '07').count, CATEGORIES.length);
   // The next hour, and the old daily batch, never collide with this hour's IDs.
-  assert.ok(!postIds('2026-12-30', latestPlan(1, '08')).some((id) => ids.includes(id)));
+  assert.ok(!postIds('2026-12-30', latestPlan(9, '08')).some((id) => ids.includes(id)));
   assert.ok(!postIds('2026-12-30').some((id) => ids.includes(id)));
-  for (const count of [0, 3, 1.5]) assert.throws(() => latestPlan(count, '07'), /Latest-news article count must be 1-2/);
-  assert.throws(() => latestPlan(1, '24'), /Invalid IST hour/);
+  for (const count of [0, 10, 1.5]) assert.throws(() => latestPlan(count, '07'), /Latest-news article count must be 1-9/);
+  assert.throws(() => latestPlan(9, '24'), /Invalid IST hour/);
   assert.equal(hourInIndia(new Date('2026-12-30T18:45:00Z')), '00');
   assert.equal(hourInIndia(new Date('2026-12-30T06:00:00Z')), '11');
-  // The draft carries the hour, and verification holds it to the plan's one article.
+  // The drafts carry the hour; verification allows one per category, within the plan's cap.
   const now = new Date('2026-12-30T01:40:00Z');
-  const first = makeDocument(article('uk'), 0, '2026-12-30', now, plan, 1);
-  assert.equal(first._id, 'drafts.newsroom-2026-12-30-h07-uk-1');
-  assert.equal(first.editorialStatus, 'in-review');
-  assert.equal(verifyPosts([first], '2026-12-30', plan).count, 1);
-  const second = makeDocument(article('uk'), 1, '2026-12-30', now, plan, 2);
-  assert.throws(() => verifyPosts([first, second], '2026-12-30', plan), /Expected 1-1 distinct batch post/);
+  const uk = makeDocument(article('uk'), 0, '2026-12-30', now, plan, 1);
+  const up = makeDocument(article('up'), 1, '2026-12-30', now, plan, 1);
+  assert.equal(uk._id, 'drafts.newsroom-2026-12-30-h07-uk-1');
+  assert.equal(uk.editorialStatus, 'in-review');
+  assert.equal(verifyPosts([uk, up], '2026-12-30', plan).count, 2);
+  const secondUk = makeDocument(article('uk'), 2, '2026-12-30', now, plan, 2);
+  assert.throws(() => verifyPosts([uk, secondUk], '2026-12-30', plan), /at most 1 post\(s\) in uk/);
+  assert.throws(() => verifyPosts([uk, up], '2026-12-30', latestPlan(1, '07')), /Expected 1-1 distinct batch post/);
 });
 
-test('each hour goes to a category with fresh news, the one waiting longest first; none is mandatory', () => {
+test('each hour writes for every category with fresh news, the one waiting longest first', () => {
   const now = new Date('2026-12-30T10:00:00Z');
   const at = (hoursAgo) => new Date(now.getTime() - hoursAgo * 3_600_000).toISOString();
   const item = (hoursAgo) => ({ id: 'x', url: 'https://www.amarujala.com/x', title: 'x', publishedAt: hoursAgo === null ? null : at(hoursAgo) });
@@ -168,12 +169,24 @@ test('each hour goes to a category with fresh news, the one waiting longest firs
     uk: [item(null)],
   };
   const lastWritten = { up: at(1), sports: at(26), world: at(40), uk: at(30) };
-  // Fresh first: dharma never had a story this fortnight, sports not since yesterday, up an
-  // hour ago. Then the stale ones, longest waiting first. Business has nothing new at all.
-  assert.deepEqual(latestCategories(candidates, lastWritten, now), ['dharma', 'sports', 'up', 'world', 'uk']);
+  // dharma never had a story this fortnight, sports not since yesterday, up an hour ago.
+  // world's newest is 20 hours old, uk's undated and business has nothing new: they sit
+  // the hour out.
+  assert.deepEqual(latestCategories(candidates, lastWritten, now), ['dharma', 'sports', 'up']);
   // Equally overdue: the fresher news goes first.
   assert.deepEqual(latestCategories({ delhi: [item(4)], lifestyle: [item(1)] }, {}, now), ['lifestyle', 'delhi']);
   assert.deepEqual(latestCategories({ up: [], world: [] }, {}, now), []);
+});
+
+test('an hourly category gives Gemini its newest stories, whichever feed they came from', () => {
+  const item = (id, publishedAt) => ({ id, publishedAt });
+  const perFeed = [
+    [item('first-feed-newest', '2026-12-30T08:00:00.000Z'), item('first-feed-older', '2026-12-30T02:00:00.000Z')],
+    [item('second-feed-newest', '2026-12-30T09:30:00.000Z')],
+    // A section index's links: dated only when fetched, so they come last.
+    [item('index-link', null)],
+  ];
+  assert.deepEqual(freshestFirst(perFeed).map((feed) => feed.map((source) => source.id)), [['second-feed-newest', 'first-feed-newest', 'first-feed-older', 'index-link']]);
 });
 
 test('reading a category\'s feeds fetches no article until that category is chosen', async (context) => {
@@ -195,8 +208,10 @@ test('reading a category\'s feeds fetches no article until that category is chos
   assert.deepEqual(perFeed.flat().map((item) => item.url), mine);
   assert.ok(perFeed.flat().every((item) => item.publishedAt && !('text' in item)));
   assert.deepEqual(fetched, ['https://hourly.abplive.com/robots.txt', 'https://hourly.abplive.com/feed']);
-  const sources = await fetchSources(perFeed, now, warnings);
-  assert.deepEqual(sources.map((source) => source.url), mine.slice(0, 6));
+  // An hourly run asks for three sources per category, and stops fetching at three.
+  const sources = await fetchSources(perFeed, now, warnings, 3);
+  assert.deepEqual(sources.map((source) => source.url), mine.slice(0, 3));
+  assert.equal(fetched.length, 2 + Math.min(3, mine.length));
   assert.ok(sources.every((source) => source.text.length >= 1200));
   assert.deepEqual(warnings, []);
 });
