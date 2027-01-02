@@ -94,9 +94,9 @@ issues, screenshots, or source code, and never prefix it with `NEXT_PUBLIC_`.
 3. Click **Run workflow** and open that run to watch progress.
 4. Read the summary after completion. Download the `newsroom-...` artifact under
    **Artifacts** on the run summary page.
-5. Open `report.json` for the full generated article, source references and evidence.
-   `report.md` has the headline, checks, and warnings. `documents.json` contains
-   proposed Sanity documents, not ready-to-import files.
+5. Open `documents.json` for the generated articles, as proposed Sanity documents (not
+   ready-to-import files). `report.md` and `report.json` have the headlines, checks and
+   warnings. Nothing a run leaves behind lists its sources (see below).
 
 The one-article run generates only the selected category and normally makes one
 Gemini generation request. It may retry transient API errors, so it is not a promise
@@ -182,8 +182,9 @@ it does not promote the exact article from a previous dry-run.
 One-article runs use IDs such as `drafts.newsroom-test-YYYY-MM-DD-up-1`. Each IST
 day/category has one such slot: once it is written, reruns report on it rather than
 creating another. These IDs do not collide with the hourly or 18-article IDs.
-Recent source URLs and exact headlines, including those of drafts still waiting for
-approval, are also checked, but semantic duplicates are not guaranteed to be detected.
+Recently used sources (by their anonymous IDs) and exact headlines, including those of
+drafts still waiting for approval, are also checked, but semantic duplicates are not
+guaranteed to be detected.
 
 The `NEWSROOM_ENABLED` and `NEWSROOM_PUBLISH` variables control scheduled runs only;
 they do **not** override a manually selected publish mode. Restrict repository write
@@ -228,13 +229,19 @@ Worth knowing:
 - A dry-run has no Sanity token and cannot see drafts, so it may pick stories
   already waiting for approval. It still writes nothing.
 
-## Every hour: the latest news
+## Every hour in office hours: the latest news
 
-Since 1 Jan 2027 the schedule runs every hour, at 47 minutes past in India
-(`cron: '17 * * * *'`, which GitHub reads as UTC), and writes the latest news: one article
-from every category that has a story from the last six hours, up to nine an hour. A
-category with nothing fresh sits the hour out; none is required.
+Since 2 Jan 2027 the newsroom writes from 9 AM to 6 PM India time: a run at 5 past each
+hour, 9:05 to 18:05, ten a day. Each writes the latest news: one article from every
+category that has a story from the last six hours, up to nine an hour. A category with
+nothing fresh sits the hour out; none is required. Nothing is written overnight, which
+spares Gemini and Sanity requests.
 
+- The runs are started by a cron-job.org job (see "The hourly trigger" below). GitHub's
+  own schedule started runs hours late or not at all, so the workflow has none.
+- `NEWSROOM_HOURS` (repository variable, default `9-18`) is the window in India hours,
+  both included. An hourly run started outside it, such as a stray trigger, stops before
+  reading or writing anything. Manual 1- and 18-article runs ignore it.
 - Every category's feeds are read, the feeds only (about 15 seconds).
 - Categories are written in order: the one whose last post on the site (newsroom or
   hand-written, draft or published) is oldest goes first. When Gemini's quota runs out
@@ -242,18 +249,45 @@ category with nothing fresh sits the hour out; none is required.
 - Each category fetches three source articles, and Gemini is asked once for one article.
   A category whose article fails the checks is skipped for the hour.
 - Drafts are named `newsroom-YYYY-MM-DD-hHH-<category>-1`, with the India hour. An hour
-  writes each category once, however often GitHub starts the workflow; a later run in the
+  writes each category once, however often the workflow is started; a later run in the
   same hour adds only categories the hour has not had yet, up to the hourly cap.
 
 Set the repository variable `NEWSROOM_LATEST_COUNT` to a number from `1` to `9` to cap
-the articles an hour (default `9`). Each article is at least one Gemini request: nine an
-hour is over 200 a day, more than a free Gemini quota may allow.
+the articles an hour (default `9`). Each article is at least one Gemini request: ten hours
+of nine is up to 90 articles and over 90 requests a day.
+
+### The hourly trigger
+
+A cron-job.org job sends `POST https://api.github.com/repos/Vedant285/aaj-ka-sach-newsroom/actions/workflows/newsroom.yml/dispatches`
+with the body `{"ref":"main","inputs":{"mode":"publish","article_count":"latest"}}`,
+the headers `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`,
+`Content-Type: application/json` and `Authorization: Bearer <key>`, on the schedule
+`5 9-18 * * *` in the Asia/Kolkata time zone. The key is a fine-grained personal access
+token limited to this repository, with Actions read and write, expiring 31 Dec 2027.
+Renew it then, or the runs stop.
 
 An hour that writes nothing is a normal outcome, and the run succeeds: no fresh readable
 story, nothing passing the checks, Gemini's quota used up, or Gemini not answering. If
 Gemini stops partway, the articles already generated are still written. The run's summary
 says what happened. Only a real fault, such as Sanity refusing the request, fails the
 run. For a manual run, `article_count=latest` (the default) does what the schedule does.
+
+## Rewritten, not copied
+
+Every article is checked against the source articles it was written from, and one that
+fails is sent back to Gemini once with the problem spelled out, then dropped if it still
+fails (`originalityErrors` in `core.mjs`):
+
+- The headline may share at most 3 words in a row with any source headline.
+- At most 6% of the body's words may sit in runs of 7 or more words copied from a source.
+  The error quotes the copied passages so the rewrite can replace them.
+- The text may not say the story came from the media: मीडिया रिपोर्ट, रिपोर्ट्स के,
+  खबरों के अनुसार, समाचार एजेंसी, अखबार, समाचार पत्र, news channels, सूत्रों के हवाले or
+  प्राप्त रिपोर्ट. Attributing a fact to the police, a ministry or an official is fine.
+
+On 1 Jan 2027, before these checks, 36 of one day's 45 drafts copied more than that from
+their sources (up to 96%), and 19 headlines followed a source's. Stricter checks mean more
+correction requests, so more Gemini quota per article.
 
 ## The full batch (manual only)
 
@@ -263,15 +297,12 @@ nine categories. Articles that still fail validation after their one correction 
 dropped, so a batch can be smaller than 18; it is written as long as at least one
 article passes.
 
-Scheduled runs are the hourly latest news above. The `cron` line in
-`.github/workflows/newsroom.yml` sets when (GitHub reads it as UTC; India is UTC+5:30):
+The hourly runs are dispatches sent by the cron-job.org job above, in publish mode: each
+hour's articles are written to Sanity as drafts awaiting approval, and nothing reaches the
+website until an editor approves each one. To pause the newsroom, disable that job, or the
+workflow in GitHub's Actions tab. `NEWSROOM_ENABLED` and `NEWSROOM_PUBLISH` governed only
+GitHub's own schedule, which the workflow no longer has.
 
-- `NEWSROOM_ENABLED=false`: no scheduled processing (initial setting).
-- `NEWSROOM_ENABLED=true`, `NEWSROOM_PUBLISH=false`: dry-runs only.
-- Both `true`: each hour's articles are written to Sanity as drafts awaiting approval.
-  Nothing reaches the website until an editor approves each one.
-
-GitHub's schedule may be delayed and public-repository inactivity can disable it.
 Free Gemini quota does not guarantee capacity for a full batch. GitHub
 Actions usage allowances are separate from API quotas. Your Windows computer does
 not need to stay on: the workflow uses a GitHub-hosted Ubuntu runner.
@@ -390,6 +421,10 @@ count/category. Using `npm.cmd` avoids PowerShell execution-policy issues with `
   slugs/tags, source references, and exact evidence excerpts. Evidence proves text
   was supplied, not that every generated claim is correct. Review factual accuracy,
   positivity and originality yourself.
+- No trace of the sources is kept (since 1 Jan 2027). A story stores only its batch day
+  and `newsroom.sourceIds`, one-way hashes of the source URLs that stop a later run
+  reusing a source. Source URLs, headlines and evidence quotes are checked during the
+  run and then discarded, and run reports and summaries list none.
 - Each story also carries an SEO description: the summary under the headline in
   Google and in WhatsApp and Facebook previews. One over the site's 160-character
   limit, with Latin letters or an outlet credit, or repeating the headline, is left
