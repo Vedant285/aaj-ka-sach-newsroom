@@ -19,7 +19,7 @@ export function configuration(env = process.env) {
     key: env.GEMINI_API_KEY ?? '', model: env.GEMINI_MODEL ?? '',
     project: env.SANITY_PROJECT_ID || 'g1o8uwxq', dataset: env.SANITY_DATASET || 'production',
     token: env.SANITY_API_TOKEN ?? '', interval: Number(env.NEWSROOM_REQUEST_INTERVAL_MS || 15000),
-    latestCount,
+    latestCount, hours: newsHours(env.NEWSROOM_HOURS || '9-18'),
     plan: latest ? latestPlan(latestCount) : batchPlan(Number(env.NEWSROOM_ARTICLE_COUNT || 1), env.NEWSROOM_CATEGORY || 'up'),
   };
   assert(/^[a-z0-9]+$/.test(config.project) && /^[a-zA-Z0-9_-]+$/.test(config.dataset), 'Invalid Sanity project or dataset');
@@ -30,6 +30,18 @@ export function configuration(env = process.env) {
 function requireGemini(config) {
   assert(config.key && !config.key.startsWith('replace-'), 'Set GEMINI_API_KEY in .env.newsroom or GitHub Actions secrets');
   assert(/^[a-zA-Z0-9._-]+$/.test(config.model) && !config.model.startsWith('replace-'), 'Set GEMINI_MODEL to a free-tier model ID from AI Studio (without models/)');
+}
+
+// The India hours an hourly run writes in, both included: "9-18" is 9:00 to 18:59 IST.
+// Since 2 Jan 2027 the newsroom works office hours only, to spare Gemini and Sanity
+// requests overnight. A run started outside them (a late or stray trigger) stops before
+// reading anything. One-article and 18-article runs are manual and ignore the window.
+export function newsHours(value) {
+  const match = /^(\d{1,2})-(\d{1,2})$/.exec(String(value).trim());
+  assert(match, 'NEWSROOM_HOURS must be two India hours such as 9-18');
+  const [from, to] = [Number(match[1]), Number(match[2])];
+  assert(from <= to && to <= 23, 'NEWSROOM_HOURS must be two India hours from 0 to 23, earliest first');
+  return { from, to };
 }
 
 export function sanityClient(config) {
@@ -325,6 +337,10 @@ export async function main(args = process.argv.slice(2)) {
   const day = dayInIndia(now);
   // An hourly run's IDs carry the hour it started in, read from the same clock as its day.
   const plan = config.latestCount ? latestPlan(config.latestCount, hourInIndia(now)) : config.plan;
+  if (plan.latest && (Number(plan.hour) < config.hours.from || Number(plan.hour) > config.hours.to)) {
+    console.log(`Outside news hours (${config.hours.from}:00 to ${config.hours.to}:59 India time). Nothing read or written.`);
+    return;
+  }
   // NEWSROOM_OUTPUT_DIR lets the offline tests keep their reports out of the repository.
   const output = resolve(process.env.NEWSROOM_OUTPUT_DIR || resolve(ROOT, 'newsroom-output'), `${day}${plan.hour ? `-h${plan.hour}` : ''}-${mode}-${Date.now()}`);
   await mkdir(output, { recursive: true });

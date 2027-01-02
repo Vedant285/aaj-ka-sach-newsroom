@@ -112,12 +112,14 @@ test('daily batches cover nine categories and exclude mystery', () => {
   assert.throws(() => batchPlan(1, 'mystery'), /Unknown newsroom category/);
 });
 
-test('the schedule writes the latest news every hour; manual runs can still choose 1 or 18', async () => {
+test('the workflow is started from outside within news hours; manual runs can still choose 1 or 18', async () => {
   const workflow = await readFile(new URL('../../.github/workflows/newsroom.yml', import.meta.url), 'utf8');
   assert.match(workflow, /options:\s*\n\s*- latest\s*\n\s*- '1'\s*\n\s*- '18'/);
   assert.match(workflow, /inputs\.article_count \|\| 'latest'/);
   assert.match(workflow, /NEWSROOM_LATEST_COUNT: \$\{\{ vars\.NEWSROOM_LATEST_COUNT \|\| '9' \}\}/);
-  assert.match(workflow, /- cron: '\d{1,2} \* \* \* \*'/);
+  assert.match(workflow, /NEWSROOM_HOURS: \$\{\{ vars\.NEWSROOM_HOURS \|\| '9-18' \}\}/);
+  // GitHub's own schedule started runs hours late or not at all; cron-job.org starts it.
+  assert.doesNotMatch(workflow, /^\s*schedule:/m);
   assert.doesNotMatch(workflow, /- mystery\b|article count is 20|Choose 20/);
 });
 

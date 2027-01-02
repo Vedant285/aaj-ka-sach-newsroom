@@ -200,6 +200,10 @@ test('the hourly schedule writes for every category with fresh news unless the r
   assert.equal(hourly.plan.perCategory, 1);
   assert.equal(configuration({ NEWSROOM_ARTICLE_COUNT: 'latest', NEWSROOM_LATEST_COUNT: '3' }).plan.count, 3);
   assert.throws(() => configuration({ NEWSROOM_ARTICLE_COUNT: 'latest', NEWSROOM_LATEST_COUNT: '10' }), /1-9/);
+  // Office hours by default: 9:00 to 18:59 India time.
+  assert.deepEqual(hourly.hours, { from: 9, to: 18 });
+  assert.deepEqual(configuration({ NEWSROOM_HOURS: '0-23' }).hours, { from: 0, to: 23 });
+  for (const hours of ['18-9', '9-24', 'nine to six']) assert.throws(() => configuration({ NEWSROOM_HOURS: hours }), /NEWSROOM_HOURS/, hours);
   // The manual runs are unchanged.
   assert.equal(configuration({ NEWSROOM_ARTICLE_COUNT: '18' }).latestCount, 0);
   assert.equal(configuration({ NEWSROOM_ARTICLE_COUNT: '18' }).plan.count, 18);
@@ -286,6 +290,32 @@ test('an hourly run writes one article per fresh category, skips what fails, and
   await assert.rejects(() => run({ sourcesFor: oneSource, generateFor: () => { throw new Error('Sanity query: HTTP 500'); } }), /Sanity query: HTTP 500/);
 });
 
+test('an hourly run outside news hours stops before it contacts anything', async (context) => {
+  // A window that leaves out the hour it is now in India, whatever that hour is.
+  const now = Number(hourInIndia());
+  const hours = now === 0 ? '1-23' : `0-${now - 1}`;
+  let requests = 0;
+  context.mock.method(globalThis, 'fetch', async () => { requests += 1; throw new Error('no request may be made outside news hours'); });
+  const logged = [];
+  context.mock.method(console, 'log', (line) => logged.push(String(line)));
+  const saved = { ...process.env };
+  const output = await mkdtemp(join(tmpdir(), 'newsroom-hours-'));
+  context.after(async () => {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+    await rm(output, { recursive: true, force: true });
+  });
+  Object.assign(process.env, {
+    NEWSROOM_ARTICLE_COUNT: 'latest', NEWSROOM_HOURS: hours, GEMINI_API_KEY: 'offline-test-key', GEMINI_MODEL: 'offline-test-model',
+    SANITY_API_TOKEN: 'offline-test-token', NEWSROOM_OUTPUT_DIR: output,
+  });
+  await main(['--publish']);
+  if (Number(hourInIndia()) !== now) return; // Crossed into the next hour mid-test.
+  assert.equal(requests, 0);
+  assert.deepEqual(await readdir(output), []);
+  assert.ok(logged.some((line) => line.startsWith('Outside news hours')));
+});
+
 // One distinct headline per category for the simulated run: similar headlines would be
 // dropped as repeats of each other.
 const HEADLINES = {
@@ -364,6 +394,8 @@ test('an hourly publish run reads every feed once and writes one draft for each 
   Object.assign(process.env, {
     NEWSROOM_ARTICLE_COUNT: 'latest', GEMINI_API_KEY: 'offline-test-key', GEMINI_MODEL: 'offline-test-model',
     SANITY_API_TOKEN: 'offline-test-token', NEWSROOM_REQUEST_INTERVAL_MS: '1000', NEWSROOM_OUTPUT_DIR: output,
+    // Whatever time the tests run at.
+    NEWSROOM_HOURS: '0-23',
   });
   delete process.env.GITHUB_STEP_SUMMARY;
   delete process.env.NEWSROOM_LATEST_COUNT;
