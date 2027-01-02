@@ -35,10 +35,10 @@ on:
           - lifestyle
         default: up
         required: true
-  schedule:
-    # Every hour at 17 minutes past in UTC, which is 47 minutes past in India. Busy GitHub
-    # starts scheduled runs late and skips some.
-    - cron: '17 * * * *'
+  # No schedule here: GitHub started scheduled runs hours late or not at all, so since
+  # 1 Jan 2027 a cron-job.org job starts this workflow (mode publish, article count latest)
+  # at 5 past every hour from 9:05 to 18:05 India time. NEWSROOM_HOURS below stops any
+  # hourly run outside those hours before it reads or writes anything.
 
 permissions:
   contents: read
@@ -56,6 +56,7 @@ jobs:
       NEWSROOM_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || (vars.NEWSROOM_PUBLISH == 'true' && 'publish' || 'dry-run') }}
       NEWSROOM_ARTICLE_COUNT: ${{ github.event_name == 'workflow_dispatch' && inputs.article_count || 'latest' }}
       NEWSROOM_LATEST_COUNT: ${{ vars.NEWSROOM_LATEST_COUNT || '9' }}
+      NEWSROOM_HOURS: ${{ vars.NEWSROOM_HOURS || '9-18' }}
       NEWSROOM_CATEGORY: ${{ inputs.category || 'up' }}
     steps:
       - name: Check out repository
